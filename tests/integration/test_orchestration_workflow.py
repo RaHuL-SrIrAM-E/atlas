@@ -247,7 +247,10 @@ def test_explicit_release_resumes_a_parked_operation_and_keeps_history(
     session_factory: sessionmaker[Session],
 ) -> None:
     h, bid, _ = parked(session_factory)
-    released = release_from_manual_review(lambda: SqlAlchemyUnitOfWork(session_factory), h.clock, bid)
+    # (setup: the unit of work uses the harness's database clock, as every other component does)
+    released = release_from_manual_review(
+        lambda: SqlAlchemyUnitOfWork(session_factory, h.clock), h.clock, bid
+    )
     assert released == 1
     view = h.orchestrator.get_status(bid)
     trip = op_of(view, Op.CREATE_TRIP)

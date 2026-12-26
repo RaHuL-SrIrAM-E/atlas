@@ -605,3 +605,86 @@ def test_a_lifecycle_timestamp_is_read_after_the_lock_not_before_waiting_for_it(
     view = h.orchestrator.get_status(bid)
     assert view.booking.booking.status is S.TRIP_CREATED
     assert view.booking.booking.updated_at >= T0 + timedelta(seconds=10)
+
+
+# ====================================================================================================
+# release_from_manual_review uses database time too
+# ====================================================================================================
+
+
+def parked_trip(factory):  # type: ignore[no-untyped-def]
+    """A trip that exhausted its (provably NOT_EXECUTED) retries and is parked for manual review."""
+    provider = ScriptedMockProvider(caps())
+    provider.script_writes(Op.CREATE_TRIP, *[Write.TRANSIENT] * 2)  # = max_write_attempts
+    h = Harness.build(factory, provider=provider, max_write_attempts=2)
+    bid = h.new_booking()
+    for _ in range(3):
+        h.orchestrator.advance(bid)
+        h.clock.advance(seconds=30)
+    assert h.orchestrator.get_status(bid).booking.manual_review_reason
+    return h, bid
+
+
+class WildlyWrongClock:
+    """A process-local clock that is years off. Nothing may ever persist its value."""
+
+    def now(self) -> datetime:
+        return datetime(1999, 1, 1, tzinfo=timezone.utc)
+
+
+def test_a_wrong_process_local_clock_cannot_influence_the_persisted_release_timestamps(
+    session_factory: sessionmaker[Session],
+) -> None:
+    from atlas.application.manual_review import release_from_manual_review
+
+    h, bid = parked_trip(session_factory)
+    db_now = h.clock.now()
+    released = release_from_manual_review(
+        lambda: SqlAlchemyUnitOfWork(session_factory, h.clock), WildlyWrongClock(), bid
+    )
+    assert released == 1
+    t = trip(h.orchestrator.get_status(bid))
+    assert t.next_attempt_at == db_now  # the database clock, not 1999
+    release_note = t.response_summary["released_from_manual_review"][0]
+    assert datetime.fromisoformat(release_note["at"]) == db_now
+    assert t.updated_at == db_now
+    assert "1999" not in str(release_note) and t.next_attempt_at.year != 1999
+    assert h.orchestrator.advance(bid).booking.booking.status is S.CONFIRMED  # and it resumes
+
+
+def test_release_ignores_the_clock_argument_entirely(session_factory: sessionmaker[Session]) -> None:
+    from atlas.application.manual_review import release_from_manual_review
+
+    h, bid = parked_trip(session_factory)
+    db_now = h.clock.now()
+    release_from_manual_review(lambda: SqlAlchemyUnitOfWork(session_factory, h.clock), None, bid)
+    assert trip(h.orchestrator.get_status(bid)).next_attempt_at == db_now
+
+
+def test_release_reads_its_timestamp_after_the_booking_row_lock(
+    session_factory: sessionmaker[Session],
+) -> None:
+    from atlas.application.manual_review import release_from_manual_review
+
+    h, bid = parked_trip(session_factory)
+    uow = lambda: SqlAlchemyUnitOfWork(session_factory, h.clock)  # noqa: E731
+    outcome: dict[str, object] = {}
+
+    def release() -> None:
+        try:
+            outcome["released"] = release_from_manual_review(uow, None, bid)
+        except BaseException as exc:  # noqa: BLE001 - the test inspects it
+            outcome["error"] = exc
+
+    with uow() as holder:
+        holder.bookings.get_for_update(bid)  # hold the booking lock
+        worker = threading.Thread(target=release)
+        worker.start()
+        time.sleep(0.6)  # the release is now blocked waiting for the lock
+        h.clock.advance(seconds=100)  # database time moves on while it waits
+        later = h.clock.now()
+    worker.join(30)
+
+    assert "error" not in outcome, outcome.get("error")
+    t = trip(h.orchestrator.get_status(bid))
+    assert t.next_attempt_at == later  # stamped AFTER the wait, not before it
