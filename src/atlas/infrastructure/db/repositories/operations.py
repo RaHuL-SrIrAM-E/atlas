@@ -3,7 +3,7 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import func, literal, or_, select, update
+from sqlalchemy import and_, func, literal, not_, or_, select, update
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Session
 
@@ -12,12 +12,22 @@ from atlas.application.records import StoredOperation
 from atlas.domain.models import ProviderOperation, ProviderOperationStatus as OpStatus
 from atlas.infrastructure.db.canonical import ensure_no_sensitive_keys, validate_json
 from atlas.infrastructure.db.errors import OperationNotFoundError
+from atlas.infrastructure.db.orm import BookingTransactionRow as Booking
 from atlas.infrastructure.db.orm import ProviderOperationRow as Row
 from atlas.infrastructure.db.repositories._errors import translate_integrity_errors
 
 _PENDING = OpStatus.PENDING.value
 _WRITE_TYPES = ("CREATE_TRIP", "INITIATE_CHECKOUT", "CONFIRM_BOOKING", "CANCEL_BOOKING")
 _UNCERTAIN = (OpStatus.UNKNOWN.value, OpStatus.TIMEOUT.value, OpStatus.TRANSIENT_FAILURE.value)
+
+
+def _recovery_ready(now: datetime) -> tuple[Any, Any]:
+    """Operations of a booking that is backing off after a recovery failure, or that recovery
+    parked, are not offered again: a poisoned item must not occupy the head of every batch."""
+    return (
+        or_(Booking.recovery_retry_at.is_(None), Booking.recovery_retry_at <= now),
+        not_(and_(Booking.recovery_failures > 0, Booking.manual_review_reason.is_not(None))),
+    )
 
 
 def _to_stored(row: Row) -> StoredOperation:
@@ -177,7 +187,13 @@ class OperationRepository:
         """In flight with an expired lease: the result may have been lost in a crash."""
         rows = self._session.scalars(
             select(Row)
-            .where(Row.status == _PENDING, Row.dispatched_at.is_not(None), Row.lease_expires_at <= now)
+            .join(Booking, Booking.transaction_id == Row.transaction_id)
+            .where(
+                Row.status == _PENDING,
+                Row.dispatched_at.is_not(None),
+                Row.lease_expires_at <= now,
+                *_recovery_ready(now),
+            )
             .order_by(Row.lease_expires_at)
             .limit(limit)
         )
@@ -187,11 +203,13 @@ class OperationRepository:
         """Persisted intents that are due and not parked."""
         rows = self._session.scalars(
             select(Row)
+            .join(Booking, Booking.transaction_id == Row.transaction_id)
             .where(
                 Row.status == _PENDING,
                 Row.dispatched_at.is_(None),
                 Row.manual_review_reason.is_(None),
                 or_(Row.next_attempt_at.is_(None), Row.next_attempt_at <= now),
+                *_recovery_ready(now),
             )
             .order_by(Row.created_at)
             .limit(limit)

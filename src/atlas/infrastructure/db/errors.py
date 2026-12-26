@@ -1,11 +1,13 @@
 """Persistence-level errors."""
 
+from atlas.application.errors import LostRaceError
+
 
 class PersistenceError(Exception):
     """Base class."""
 
 
-class ConcurrentModificationError(PersistenceError):
+class ConcurrentModificationError(PersistenceError, LostRaceError):
     """Optimistic concurrency check failed: the stored version is not the expected one."""
 
 

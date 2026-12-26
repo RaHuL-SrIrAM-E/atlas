@@ -63,6 +63,11 @@ Implications:
 Event metadata is validated: JSON only (no floats) and keys that look like secrets or payment data (`password`, `token`, `authorization`, `card_number`, `cvv`, `pan`, `iban`, ...) are rejected. This is best-effort key matching, not a data-loss-prevention system. `request_payload` is stored verbatim: **callers must not put card data or credentials in it.**
 
 
+## Migration `0005`: recovery failure tracking
+Source: `alembic/versions/0005_recovery_failures.py`. Design: [ADR-009](decisions/ADR-009-recovery-isolation.md). Adds to `booking_transactions`: `recovery_failures` (int NOT NULL default 0, CHECK `>= 0`), `recovery_retry_at` (timestamptz, backoff: not due before), `last_recovery_error` (text, CHECK length `<= 200`; an exception class name, never a message). `recovery_retry_at` is separate from `next_action_at` (which is also the polling lease) so recording a failure can never overwrite scheduling metadata. Existing rows get 0 / NULL / NULL: no backfill is needed.
+
+**Downgrade limitation / data loss:** `alembic downgrade 0004` drops the three columns. Counters and backoff times are lost: a booking that was backing off is immediately due again and its streak toward automatic parking restarts. A booking already parked keeps its `manual_review_reason` (an older column) and its append-only annotations still say why. Verified on the disposable database (bookings kept, columns gone, `alembic check` clean after re-upgrade; the re-upgraded row has `recovery_failures = 0`).
+
 ## Migration `0004`: `transaction_annotations` (append-only audit of operational decisions)
 Source: `alembic/versions/0004_transaction_annotations.py`. Design: [ADR-008](decisions/ADR-008-annotation-audit-trail.md).
 

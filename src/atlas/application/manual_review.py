@@ -37,6 +37,7 @@ def release_from_manual_review(
         u.bookings.set_schedule(
             booking_id, next_action_at=None, reconcile_attempts=0, manual_review_reason=None
         )
+        u.bookings.clear_recovery_failures(booking_id)  # an operator release restarts the streak
         if booking.manual_review_reason or released:  # nothing parked: nothing to record
             record_manual_review_release(
                 u,

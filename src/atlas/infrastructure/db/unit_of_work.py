@@ -6,9 +6,11 @@ from types import TracebackType
 from typing import Any, Protocol, Self
 from uuid import UUID
 
+from sqlalchemy import exc as sa_exc
 from sqlalchemy import text
 from sqlalchemy.orm import Session, sessionmaker
 
+from atlas.application.errors import InfrastructureUnavailableError
 from atlas.application.records import CreateOutcome
 from atlas.infrastructure.db.idempotency import create_idempotent
 from atlas.infrastructure.db.repositories import (
@@ -35,6 +37,14 @@ class PostgresTime:
     def now(self, session: Session) -> datetime:
         value = session.execute(text("SELECT clock_timestamp()")).scalar_one()
         return value.astimezone(timezone.utc)
+
+
+def is_infrastructure_failure(exc: BaseException) -> bool:
+    """Connection/pool/server-side operational failures (incl. deadlock and statement timeout):
+    they say nothing about the data being processed. Integrity and data errors are NOT included."""
+    return isinstance(exc, (sa_exc.OperationalError, sa_exc.InterfaceError, sa_exc.TimeoutError)) or (
+        isinstance(exc, sa_exc.DBAPIError) and exc.connection_invalidated
+    )
 
 
 class SqlAlchemyUnitOfWork:
@@ -68,14 +78,28 @@ class SqlAlchemyUnitOfWork:
         tb: TracebackType | None,
     ) -> None:
         assert self._session is not None
+        session = self._session
+        failure: BaseException | None = exc
         try:
-            if exc_type is None:
-                self._session.commit()
+            if exc is None:
+                session.commit()
             else:
-                self._session.rollback()
+                try:
+                    session.rollback()
+                except Exception:  # noqa: BLE001 - a failed rollback must not mask the original error
+                    pass
+        except Exception as commit_error:  # noqa: BLE001
+            failure = commit_error  # the commit itself failed; BaseException still propagates
         finally:
-            self._session.close()
             self._session = None
+            try:
+                session.close()
+            except Exception:  # noqa: BLE001 - a dead connection cannot be closed cleanly
+                pass
+        if failure is not None and is_infrastructure_failure(failure):
+            raise InfrastructureUnavailableError(type(failure).__name__) from failure
+        if exc is None and failure is not None:
+            raise failure
 
     def now(self) -> datetime:
         assert self._session is not None

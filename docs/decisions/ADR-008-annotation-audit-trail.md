@@ -13,6 +13,10 @@
 
 **Deterministic merge with lifecycle events** (`application/history.py`): causal, not temporal. An event's `sequence` is the version it produced; an annotation stores the version current when it was written. Sort key: `(booking_version, event-before-annotation, sequence, id)`. An annotation therefore sits right after the event that created its version and before the next event; same-version annotations keep their own sequence order; the id is only a last stable tie-break. Timestamps are display data: ties, reversals and clock skew cannot change the order, and the result does not depend on input order.
 
+**Causal presentation order is not wall-clock chronology.** `BookingView.history` answers "what had happened to the booking's lifecycle when this decision was made", not "what happened first by the clock". Two annotations or an annotation and an event can appear in an order that differs from their `occurred_at` values (for example when a transaction read database time before another one that committed first, or after clock adjustments on the database host). That is intended: `occurred_at` is shown beside every entry for chronology; the list order is the deterministic causal one. Do not sort the merged history by timestamp to "fix" it, and do not read an entry's position as a time comparison.
+
+**Not backfilled:** bookings parked before migration 0004 have no `MANUAL_REVIEW_PARKED` annotation; there is no safe source for who or when, so none is invented. Their current `manual_review_reason` remains the only record.
+
 **Wired in I2:** every booking-level park (`dispatcher._apply`, and the two paths in `lookups.py`) writes `MANUAL_REVIEW_PARKED` (reason, source, operation); `release_from_manual_review` writes `MANUAL_REVIEW_RELEASED` (previous reason, released operations) only if something was parked. The other kinds exist in the schema and are used by later increments.
 
 **Alternatives rejected:** extending `transaction_events` (breaks `sequence == version` and the shape CHECK); a free-form log column on the booking (not append-only, loses history); timestamp-ordered merge (ties and skew make it non-deterministic).

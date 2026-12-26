@@ -23,6 +23,9 @@ class StoredBooking:
     next_action_at: datetime | None = None  # when the next poll/reconciliation is due (doubles as a lease)
     reconcile_attempts: int = 0  # consecutive inconclusive status lookups
     manual_review_reason: str | None = None  # set => automation stops for this booking
+    recovery_failures: int = 0  # consecutive recovery-item failures (never infrastructure errors)
+    recovery_retry_at: datetime | None = None  # backoff: not due before this
+    last_recovery_error: str | None = None  # exception class name only
 
 
 @dataclass(frozen=True)

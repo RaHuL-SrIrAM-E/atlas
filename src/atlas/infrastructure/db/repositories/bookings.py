@@ -2,7 +2,7 @@ from uuid import UUID
 
 from datetime import datetime
 
-from sqlalchemy import or_, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session
 
 from atlas.domain.models import BookingTransaction
@@ -28,6 +28,9 @@ def to_stored(row: BookingTransactionRow) -> StoredBooking:
         next_action_at=row.next_action_at,
         reconcile_attempts=row.reconcile_attempts,
         manual_review_reason=row.manual_review_reason,
+        recovery_failures=row.recovery_failures,
+        recovery_retry_at=row.recovery_retry_at,
+        last_recovery_error=row.last_recovery_error,
     )
 
 
@@ -115,6 +118,60 @@ class BookingRepository:
         self._session.expire_all()
         return result.rowcount == 1  # type: ignore[attr-defined]
 
+    # ---- recovery failure tracking: single atomic statements, never touching next_action_at ----
+
+    def increment_recovery_failures(self, transaction_id: UUID, *, error: str) -> int:
+        """Atomic `recovery_failures + 1` (no read-modify-write, so concurrent workers cannot
+        lose an increment). `error` is an exception class name, truncated to the column limit."""
+        count = self._session.execute(
+            update(BookingTransactionRow)
+            .where(BookingTransactionRow.transaction_id == transaction_id)
+            .values(
+                recovery_failures=BookingTransactionRow.recovery_failures + 1,
+                last_recovery_error=error[:200],
+            )
+            .returning(BookingTransactionRow.recovery_failures)
+        ).scalar_one_or_none()
+        if count is None:
+            raise BookingNotFoundError(str(transaction_id))
+        self._session.expire_all()
+        return int(count)
+
+    def set_recovery_backoff(
+        self, transaction_id: UUID, *, retry_at: datetime | None, park_reason: str | None
+    ) -> None:
+        """Set the backoff; park only if not already parked (never overwrites an existing
+        manual-review reason). Leaves `next_action_at` and the lifecycle untouched."""
+        values: dict[str, object] = {"recovery_retry_at": retry_at}
+        if park_reason is not None:
+            values["manual_review_reason"] = func.coalesce(
+                BookingTransactionRow.manual_review_reason, park_reason
+            )
+        result = self._session.execute(
+            update(BookingTransactionRow)
+            .where(BookingTransactionRow.transaction_id == transaction_id)
+            .values(**values)
+        )
+        if result.rowcount != 1:  # type: ignore[attr-defined]
+            raise BookingNotFoundError(str(transaction_id))
+        self._session.expire_all()
+
+    def clear_recovery_failures(self, transaction_id: UUID) -> bool:
+        """A clean pass resets the streak. Writes nothing when there is nothing to clear."""
+        result = self._session.execute(
+            update(BookingTransactionRow)
+            .where(
+                BookingTransactionRow.transaction_id == transaction_id,
+                or_(
+                    BookingTransactionRow.recovery_failures > 0,
+                    BookingTransactionRow.recovery_retry_at.is_not(None),
+                ),
+            )
+            .values(recovery_failures=0, recovery_retry_at=None, last_recovery_error=None)
+        )
+        self._session.expire_all()
+        return result.rowcount == 1  # type: ignore[attr-defined]
+
     def list_due(self, now: datetime, statuses: list[str], limit: int) -> list[UUID]:
         rows = self._session.scalars(
             select(BookingTransactionRow.transaction_id)
@@ -124,6 +181,10 @@ class BookingRepository:
                 or_(
                     BookingTransactionRow.next_action_at.is_(None),
                     BookingTransactionRow.next_action_at <= now,
+                ),
+                or_(
+                    BookingTransactionRow.recovery_retry_at.is_(None),
+                    BookingTransactionRow.recovery_retry_at <= now,
                 ),
             )
             .order_by(BookingTransactionRow.updated_at)

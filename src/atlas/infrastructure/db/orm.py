@@ -58,9 +58,18 @@ class BookingTransactionRow(Base):
     next_action_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     reconcile_attempts: Mapped[int] = mapped_column(Integer, server_default=text("0"))
     manual_review_reason: Mapped[str | None] = mapped_column(Text)
+    # Recovery failure tracking (migration 0005): bounded backoff for poisoned items.
+    recovery_failures: Mapped[int] = mapped_column(Integer, server_default=text("0"))
+    recovery_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_recovery_error: Mapped[str | None] = mapped_column(Text)
 
     __table_args__ = (
         CheckConstraint(_in("status", BookingStatus), name="ck_booking_transactions_status"),
+        CheckConstraint("recovery_failures >= 0", name="ck_booking_transactions_recovery_failures"),
+        CheckConstraint(
+            "last_recovery_error IS NULL OR length(last_recovery_error) <= 200",
+            name="ck_booking_transactions_last_recovery_error",
+        ),
         CheckConstraint("reconcile_attempts >= 0", name="ck_booking_transactions_reconcile_attempts"),
         CheckConstraint(
             "manual_review_reason IS NULL OR length(manual_review_reason) > 0",

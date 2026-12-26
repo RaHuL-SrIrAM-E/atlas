@@ -89,6 +89,8 @@ class Harness:
         lease: timedelta = timedelta(seconds=60),
         client_deadline: timedelta | None = None,
         lease_margin: timedelta = timedelta(seconds=5),
+        failure_policy: ExponentialBackoff | None = None,
+        max_infra_streak: int = 3,
     ) -> "Harness":
         provider = provider or ScriptedMockProvider()
         clock = clock or FakeClock()
@@ -114,7 +116,14 @@ class Harness:
             crash,
             dispatcher,
             BookingOrchestrator(uow, provider, dispatcher, checkpoint=crash),
-            ReconciliationService(uow, provider, dispatcher, checkpoint=crash),
+            ReconciliationService(
+                uow,
+                provider,
+                dispatcher,
+                checkpoint=crash,
+                **({"failure_policy": failure_policy} if failure_policy else {}),
+                max_consecutive_infrastructure_failures=max_infra_streak,
+            ),
         )
 
     def new_booking(self, key: str = "k1", payload: dict[str, Any] | None = None):  # type: ignore[no-untyped-def]

@@ -107,7 +107,17 @@ Booking row lock (`SELECT … FOR UPDATE`) for intent creation and result record
 ## Audit trail of manual review
 Parking and releasing are recorded in the append-only `transaction_annotations` stream ([ADR-008](decisions/ADR-008-annotation-audit-trail.md)): `MANUAL_REVIEW_PARKED` (reason, source, operation) and `MANUAL_REVIEW_RELEASED` (previous reason, released operations), written in the same transaction as the decision. `BookingView.history` merges them with the lifecycle events in a deterministic causal order.
 
+## Recovery isolation (`run_once`)
+See [ADR-009](decisions/ADR-009-recovery-isolation.md). One item's failure never stops the pass; `BaseException` always propagates. Outcomes are `PROCESSED` / `SKIPPED` / `FAILED` / `INFRASTRUCTURE_FAILURE` in `ReconciliationReport.items`.
+- Database trouble (`InfrastructureUnavailableError`) is **never** charged to a booking: no counter, no backoff, no park. Three consecutive ones stop the pass (`aborted`).
+- A poisoned item backs off exponentially (`recovery_retry_at`) and is not offered again until due, so it cannot hold the head of a bounded batch; after the policy maximum the booking is parked for manual review with annotations.
+- If the failure cannot be recorded, the report says `failure_recorded=False`; nothing is claimed as parked.
+- Causal history order is not wall-clock chronology: see ADR-008.
+
 ## Known limitations
+- **Persistent infrastructure-class errors tied to one item** (for example a statement that always hits `statement_timeout` because of one row) are never counted against that booking, by design, so recovery cannot tell it from a flaky database. The circuit breaker limits each pass to a few attempts, but that item is retried every pass until an operator looks. Watch `report.infrastructure_failures` and `report.aborted`.
+- **`run_once` is not a scheduler:** nothing calls it periodically yet (I4 covers driving CREATED/TRIP_CREATED bookings).
+- A clean pass that cannot reset the streak (database trouble right after the work) leaves the item `PROCESSED` with a note; the streak then self-heals on the next clean pass.
 - **Hardening in progress** (see the approved plan): `run_once()` does not yet drive bookings stuck in `CREATED` / `TRIP_CREATED` (I4); one failing item can still abort a pass (I3); contradictory provider answers, operator resolutions of a parked uncertain write, separate trip/checkout references, single in-flight lookup, claim-time booking-state validation and a polling deadline are not implemented yet (I2, I5-I8).
 - A provider that declares no request expiry and no idempotency ends every uncertain write in manual review. That is intended.
 - Polling an `AWAITING_CONFIRMATION` booking has no overall deadline: a provider that reports `PENDING` forever is polled forever (no manual-review timeout yet).
