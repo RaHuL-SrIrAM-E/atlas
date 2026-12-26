@@ -3,18 +3,19 @@
 ## States
 `CREATED`, `TRIP_CREATED`, `CHECKOUT_INITIATED`, `AWAITING_CONFIRMATION`, `CONFIRMED`, `OUTCOME_UNKNOWN`, `RECONCILIATION_REQUIRED`, `FAILED`, `CANCELLED`.
 
-## Creation and events
-`create_booking(now=...)` returns a booking in `CREATED` with `version = 0` and a `BOOKING_CREATED` event with `sequence = 0` (`from_status = None`, `to_status = CREATED`). Each accepted transition increments the version by one and emits a `STATE_TRANSITION` event whose `sequence` equals the new version. So the event stream of a booking is always `0, 1, 2, ...` with no gaps, and `booking.version` equals the last event's sequence.
+Booking status and **provider operation status are separate things**. The booking status is the business lifecycle; each provider call is a `ProviderOperation` with its own lifecycle ([failure-handling.md](failure-handling.md)). A booking only changes state when an operation outcome, recorded in the same database transaction, justifies it.
 
-`create_booking` and `transition` are deterministic for fixed inputs. Callers may supply `booking_id` and `event_id`; otherwise UUIDs are generated.
+## Creation and events
+`create_booking(now=...)` returns a booking in `CREATED` with `version = 0` and a `BOOKING_CREATED` event with `sequence = 0`. Each accepted transition increments the version by one and emits a `STATE_TRANSITION` event whose `sequence` equals the new version, so a booking's events are always `0, 1, 2, ...` and `booking.version` equals the last event's sequence.
 
 ## Transitions (`domain/states.py`, `domain/transitions.py`)
 
 | From | To | Evidence required |
 |------|----|-------------------|
-| CREATED | TRIP_CREATED | none |
-| CREATED | FAILED | none (local failure; see invariant below) |
-| CREATED | CANCELLED | none (see invariant below) |
+| CREATED | TRIP_CREATED | none (the orchestrator only does this after a `SUCCEEDED` `CREATE_TRIP`) |
+| CREATED | **OUTCOME_UNKNOWN** *(M2)* | none: an uncertain `CREATE_TRIP` |
+| CREATED | FAILED | none **only if no provider operation was ever dispatched**; otherwise definitive provider failure |
+| CREATED | CANCELLED | none **only if no provider operation was ever dispatched**; otherwise verified cancellation |
 | TRIP_CREATED | CHECKOUT_INITIATED | none |
 | TRIP_CREATED | FAILED | definitive provider failure |
 | TRIP_CREATED | CANCELLED | verified cancellation |
@@ -25,62 +26,64 @@
 | AWAITING_CONFIRMATION | OUTCOME_UNKNOWN | none |
 | AWAITING_CONFIRMATION | FAILED | definitive provider failure |
 | OUTCOME_UNKNOWN | RECONCILIATION_REQUIRED | none |
+| RECONCILIATION_REQUIRED | **TRIP_CREATED** *(M2)* | a `SUCCEEDED` `CREATE_TRIP` operation with a provider reference |
 | RECONCILIATION_REQUIRED | CONFIRMED | confirmation evidence |
 | RECONCILIATION_REQUIRED | FAILED | definitive provider failure |
 | RECONCILIATION_REQUIRED | CANCELLED | verified cancellation |
 | CONFIRMED | CANCELLED | verified cancellation |
 
-`FAILED` and `CANCELLED` are terminal. All other pairs are rejected.
+`FAILED` and `CANCELLED` are terminal. All other pairs are rejected. Cancellation is modelled in the domain but **not orchestrated** yet.
 
-```
-CREATED -> TRIP_CREATED -> CHECKOUT_INITIATED -> AWAITING_CONFIRMATION -> CONFIRMED -> CANCELLED
-                                   |                     |
-                                   +--> OUTCOME_UNKNOWN <+
-                                             |
-                                   RECONCILIATION_REQUIRED -> CONFIRMED | FAILED | CANCELLED
-```
+Happy path: `CREATED → TRIP_CREATED → CHECKOUT_INITIATED → AWAITING_CONFIRMATION → CONFIRMED`.
 
-## Invariant: `CREATED` has no provider side effects
-In `CREATED`, no call to an external provider has been made. Therefore:
-- `CREATED -> CANCELLED` needs no provider evidence: there is nothing external to cancel or verify.
-- `CREATED -> FAILED` needs no provider evidence: it represents a local failure (for example validation) before any provider call.
+Uncertainty path: `CREATED | CHECKOUT_INITIATED | AWAITING_CONFIRMATION → OUTCOME_UNKNOWN → RECONCILIATION_REQUIRED`, which resolves to `TRIP_CREATED` (with `CREATE_TRIP` evidence), `CONFIRMED`, `FAILED` or `CANCELLED`.
 
-This is an invariant the orchestration layer must uphold: **it must not issue any provider call while the booking is still `CREATED`**. The first provider call (trip creation) must be attempted only as part of leaving `CREATED`; once that call has been made or might have been made, the booking is no longer eligible for the evidence-free shortcuts. (How the orchestrator sequences this is a future milestone; the domain cannot enforce it on its own.)
+## The meaning of `CREATED` (revised in Milestone 2)
+`CREATED` means **no provider operation has been dispatched for this booking.**
+- While that holds, a local cancel or fail needs no provider evidence (nothing external exists).
+- The moment any provider operation is dispatched (claimed for sending), the booking can no longer be failed or cancelled locally, **whatever its status**: `transition(..., external_operation_dispatched=True)` rejects an evidence-free `FAILED`/`CANCELLED`. The orchestrator always passes the flag, derived from `provider_operations.attempt_count > 0`, which survives re-arming.
+- An uncertain `CREATE_TRIP` therefore moves the booking `CREATED -> OUTCOME_UNKNOWN`; it is never left looking untouched.
+- `RECONCILIATION_REQUIRED -> TRIP_CREATED` lets reconciliation resume the workflow after proving the trip exists, or after a re-armed `CREATE_TRIP` succeeds.
 
 ## `OUTCOME_UNKNOWN`
-`OUTCOME_UNKNOWN` can only move to `RECONCILIATION_REQUIRED`. There is no direct retry, confirmation, failure or cancellation from it, whatever evidence is supplied. Any new provider information is gathered during reconciliation, from `RECONCILIATION_REQUIRED`.
+Exits only to `RECONCILIATION_REQUIRED`. No retry, confirmation, failure or cancellation directly from it. `ReconciliationService.run_once()` performs that transition, which doubles as the claim by a reconciler.
 
-## Provider outcome classification and `FAILED`
+## Evidence
 
-Each `ProviderOperation` carries a classified `status`:
+**Confirmation** (`CONFIRMED`) requires a `QUERY_STATUS` operation that is:
+1. for the same booking,
+2. `SUCCEEDED` (the lookup itself worked),
+3. with **`reported_state = CONFIRMED`** (the provider says the booking is confirmed),
+4. with a provider reference.
 
-| Status | Meaning | Definitive? | Allows `FAILED`? |
-|--------|---------|-------------|------------------|
-| `SUCCEEDED` | Provider accepted the operation | Yes (success) | No |
-| `REJECTED` | Provider explicitly refused the operation (definitive provider rejection) | Yes (failure) | **Yes** |
-| `TRANSIENT_FAILURE` | Temporary error (e.g. 503, throttling); the operation may or may not have been applied | No | No |
-| `TIMEOUT` | No response; the operation may have been applied | No | No |
-| `UNKNOWN` | Ambiguous or malformed response | No | No |
-| `LOOKUP_FAILED` | A status query that returned no usable answer (unsuccessful status lookup) | No | No |
-| `NOT_FOUND`, `not_found_is_authoritative = False` (default) | Provider says it cannot find the booking | No | No |
-| `NOT_FOUND`, `not_found_is_authoritative = True`, type `QUERY_STATUS` | Provider guarantees that no such booking exists and none can still appear | Yes (failure) | **Yes** |
-| `PENDING` | Call not finished | No | No |
+A successful lookup that reports `PENDING` (or `FAILED`, or nothing) can never confirm. `CONFIRM_BOOKING` operations no longer establish confirmation.
 
-Rules:
-- A temporary `NOT_FOUND` is **never** definitive on its own. A provider may return it before a just-created booking becomes visible. `not_found_is_authoritative` may be set to true only by a provider adapter that documents such a guarantee for that provider (for example strong read-after-write consistency). The domain never assumes it.
-- Authoritative `NOT_FOUND` counts only for `QUERY_STATUS` operations.
-- A `REJECTED` `CANCEL_BOOKING` is **not** evidence of booking failure: it suggests the booking may still exist. Operation types that can justify `FAILED` are `CREATE_TRIP`, `INITIATE_CHECKOUT`, `CONFIRM_BOOKING` and `QUERY_STATUS`.
-- Evidence must belong to the same booking.
-- `FAILED` from any state other than `CREATED` therefore requires definitive evidence that the operation failed and that no successful external booking remains. Uncertainty always routes through `OUTCOME_UNKNOWN` -> `RECONCILIATION_REQUIRED` instead.
+**Definitive failure** (`FAILED` after any provider involvement): an operation of type `CREATE_TRIP`, `INITIATE_CHECKOUT`, `CONFIRM_BOOKING` or `QUERY_STATUS` that is
+- `REJECTED`; or
+- a successful `QUERY_STATUS` with `reported_state = FAILED`; or
+- a `QUERY_STATUS` `NOT_FOUND` whose `not_found_is_authoritative` is true.
 
-Known gap: the domain checks the single piece of evidence passed to it. It does not prove that no *other* earlier operation succeeded. Preventing that (for example with operation history and idempotency keys) belongs to the application/persistence layers.
+`TRANSIENT_FAILURE`, `TIMEOUT`, `UNKNOWN`, `LOOKUP_FAILED`, `PENDING` and a plain `NOT_FOUND` are never definitive. A `REJECTED` cancellation says nothing about the booking failing.
 
-## Confirmation and cancellation evidence
-- Confirmation: a `SUCCEEDED` `CONFIRM_BOOKING` or `QUERY_STATUS` operation for the same booking with a `provider_reference`.
-- Cancellation (from any state except `CREATED`): a `SUCCEEDED` `CANCEL_BOOKING` operation for the same booking with a `provider_reference`.
+**Trip creation after reconciliation:** `SUCCEEDED` `CREATE_TRIP` with a provider reference.
+
+**Cancellation** (not orchestrated yet): `SUCCEEDED` `CANCEL_BOOKING` with a provider reference.
+
+## `reported_state`
+A provider-operation field (only on a `SUCCEEDED` `QUERY_STATUS`): the booking state *as the provider reports it*: `PENDING` (known, not confirmed), `CONFIRMED`, `FAILED`. It is deliberately separate from the operation's execution `status`. For a `CREATE_TRIP` subject, `PENDING` + a reference means "the trip exists".
 
 ## Timestamps
-All timestamps must be timezone-aware; naive values (and `tzinfo` objects that return no offset) are rejected. Valid values are normalised to UTC. `transition()` additionally rejects a `now` earlier than the booking's `updated_at`; equal values are allowed. Models also reject `updated_at < created_at` and, for operations, `completed_at < created_at`.
+All timestamps must be timezone-aware; naive values are rejected and valid ones are normalised to UTC. `transition()` rejects a `now` earlier than the booking's `updated_at`. Models reject `updated_at < created_at` and `completed_at < created_at`.
 
-## Open design points
-- A trip created at the provider and then abandoned leaves a provider-side artefact; handling it is a future orchestration concern.
+## Orchestrated flow (Milestone 2)
+```
+create_booking (idempotent)                      CREATED
+advance: CREATE_TRIP   -- success -->            TRIP_CREATED
+advance: INITIATE_CHECKOUT (state change and intent in one txn)
+                                                 CHECKOUT_INITIATED -- success --> AWAITING_CONFIRMATION
+advance: QUERY_STATUS (poll) -- reports CONFIRMED --> CONFIRMED
+                             -- reports PENDING   --> stay; poll again later
+                             -- reports FAILED     --> FAILED
+any write: REJECTED -> FAILED;  timeout / lost response -> OUTCOME_UNKNOWN -> reconciliation
+```
+See [architecture.md](architecture.md) for the sequence diagrams and [failure-handling.md](failure-handling.md) for every failure path.

@@ -45,6 +45,18 @@ class ProviderOperationStatus(StrEnum):
     NOT_FOUND = "NOT_FOUND"  # provider says it has no such booking (see authoritative flag)
 
 
+class ReportedState(StrEnum):
+    """Booking state *as reported by the provider* in a successful status lookup.
+
+    Distinct from the execution status of the lookup itself: a lookup can SUCCEED while
+    reporting PENDING, and that must never confirm a booking.
+    """
+
+    PENDING = "PENDING"  # provider knows the booking/trip; not confirmed
+    CONFIRMED = "CONFIRMED"
+    FAILED = "FAILED"  # provider reports the booking definitively failed
+
+
 class ProviderOperation(BaseModel):
     """Record of one call to an external provider; the source of evidence."""
 
@@ -56,6 +68,7 @@ class ProviderOperation(BaseModel):
     status: ProviderOperationStatus
     idempotency_key: str = Field(min_length=1)
     provider_reference: str | None = Field(default=None, min_length=1)
+    reported_state: ReportedState | None = None
     # True only when the provider guarantees NOT_FOUND means "no booking exists and none
     # can still appear" (e.g. read-your-writes consistency). Set by the provider adapter,
     # never assumed by the domain.
@@ -69,6 +82,11 @@ class ProviderOperation(BaseModel):
             raise ValueError("not_found_is_authoritative only applies to NOT_FOUND")
         if self.completed_at is not None and self.completed_at < self.created_at:
             raise ValueError("completed_at precedes created_at")
+        if self.reported_state is not None and not (
+            self.type is ProviderOperationType.QUERY_STATUS
+            and self.status is ProviderOperationStatus.SUCCEEDED
+        ):
+            raise ValueError("reported_state only applies to a SUCCEEDED QUERY_STATUS operation")
         return self
 
 

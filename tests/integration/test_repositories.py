@@ -6,7 +6,11 @@ from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, sessionmaker
 
-from atlas.domain.models import BookingEventType, ProviderOperationStatus as OpStatus
+from atlas.domain.models import (
+    BookingEventType,
+    ProviderOperationStatus as OpStatus,
+    ProviderOperationType as OpType,
+)
 from atlas.domain.states import BookingStatus as S
 from atlas.domain.transitions import create_booking, transition
 from atlas.infrastructure.db.engine import session_scope
@@ -204,7 +208,9 @@ def test_events_are_append_only(session_factory: Factory, sql: str) -> None:
 
 def test_operation_roundtrip_and_listing(session_factory: Factory) -> None:
     b = new_booking(session_factory)
-    first, second = operation(b.booking.id, "k1"), operation(b.booking.id, "k2")
+    # one unresolved *write* per booking (migration 0002), so the second operation is a lookup
+    first = operation(b.booking.id, "k1")
+    second = operation(b.booking.id, "k2", OpType.QUERY_STATUS)
     with session_scope(session_factory) as s:
         repo = OperationRepository(s)
         repo.add(first)

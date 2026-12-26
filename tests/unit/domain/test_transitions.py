@@ -11,6 +11,7 @@ from atlas.domain.models import (
     ProviderOperation,
     ProviderOperationStatus as OpStatus,
     ProviderOperationType as OpType,
+    ReportedState,
 )
 from atlas.domain.states import ALLOWED_TRANSITIONS, TERMINAL_STATES, BookingStatus as S
 from atlas.domain.transitions import (
@@ -37,6 +38,7 @@ def op(
     status: OpStatus = OpStatus.SUCCEEDED,
     reference: str | None = "REF-1",
     booking_id: UUID = BOOKING_ID,
+    reported: ReportedState | None = None,
 ) -> ProviderOperation:
     return ProviderOperation(
         booking_id=booking_id,
@@ -44,13 +46,28 @@ def op(
         status=status,
         idempotency_key="key-1",
         provider_reference=reference,
+        reported_state=reported,
         created_at=T0,
     )
 
 
+def confirm_op(**overrides: object) -> ProviderOperation:
+    """Valid confirmation evidence: a successful lookup in which the provider reports CONFIRMED."""
+    fields: dict[str, object] = {
+        "type_": OpType.QUERY_STATUS,
+        "status": OpStatus.SUCCEEDED,
+        "reference": "REF-1",
+        "reported": ReportedState.CONFIRMED,
+    }
+    fields.update(overrides)
+    return op(**fields)  # type: ignore[arg-type]
+
+
 def evidence_for(source: S, target: S) -> ProviderOperation | None:
     if target is S.CONFIRMED:
-        return op()
+        return confirm_op()
+    if target is S.TRIP_CREATED and source is S.RECONCILIATION_REQUIRED:
+        return op(OpType.CREATE_TRIP)
     if target is S.CANCELLED and source is not S.CREATED:
         return op(OpType.CANCEL_BOOKING)
     if target is S.FAILED and source is not S.CREATED:
@@ -101,13 +118,17 @@ def test_confirmation_without_evidence_rejected(source: S) -> None:
 @pytest.mark.parametrize(
     "bad",
     [
-        op(status=OpStatus.PENDING),
-        op(status=OpStatus.UNKNOWN),
-        op(status=OpStatus.REJECTED),
-        op(reference=None),
-        op(type_=OpType.CREATE_TRIP),
-        op(type_=OpType.CANCEL_BOOKING),
-        op(booking_id=UUID(int=99)),
+        confirm_op(status=OpStatus.PENDING, reported=None),
+        confirm_op(status=OpStatus.UNKNOWN, reported=None),
+        confirm_op(status=OpStatus.REJECTED, reported=None),
+        confirm_op(reference=None),
+        confirm_op(type_=OpType.CREATE_TRIP, reported=None),
+        confirm_op(type_=OpType.CANCEL_BOOKING, reported=None),
+        confirm_op(booking_id=UUID(int=99)),
+        confirm_op(reported=ReportedState.PENDING),
+        confirm_op(reported=ReportedState.FAILED),
+        confirm_op(reported=None),
+        op(OpType.CONFIRM_BOOKING),  # legacy op type no longer establishes confirmation
     ],
 )
 def test_confirmation_with_insufficient_evidence_rejected(bad: ProviderOperation) -> None:
@@ -120,7 +141,7 @@ def test_confirmation_with_query_status_evidence_accepted() -> None:
         booking(S.RECONCILIATION_REQUIRED),
         S.CONFIRMED,
         now=T1,
-        evidence=op(OpType.QUERY_STATUS),
+        evidence=confirm_op(),
     )
     assert result.booking.status is S.CONFIRMED
 
@@ -200,7 +221,7 @@ def test_cancellation_before_provider_involvement_needs_no_evidence() -> None:
 
 
 def test_event_generated_for_accepted_transition() -> None:
-    evidence = op()
+    evidence = confirm_op()
     result = transition(
         booking(S.AWAITING_CONFIRMATION, 3),
         S.CONFIRMED,

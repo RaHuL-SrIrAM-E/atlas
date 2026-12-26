@@ -1,13 +1,15 @@
 from uuid import UUID
 
-from sqlalchemy import select, update
+from datetime import datetime
+
+from sqlalchemy import or_, select, update
 from sqlalchemy.orm import Session
 
 from atlas.domain.models import BookingTransaction
 from atlas.infrastructure.db.canonical import validate_json
 from atlas.infrastructure.db.errors import BookingNotFoundError, ConcurrentModificationError
 from atlas.infrastructure.db.orm import BookingTransactionRow
-from atlas.infrastructure.db.records import StoredBooking
+from atlas.application.records import StoredBooking
 from atlas.infrastructure.db.repositories._errors import translate_integrity_errors
 
 
@@ -23,6 +25,9 @@ def to_stored(row: BookingTransactionRow) -> StoredBooking:
         provider=row.provider,
         provider_reference=row.provider_reference,
         request_payload=row.request_payload,
+        next_action_at=row.next_action_at,
+        reconcile_attempts=row.reconcile_attempts,
+        manual_review_reason=row.manual_review_reason,
     )
 
 
@@ -59,6 +64,72 @@ class BookingRepository:
     def get(self, transaction_id: UUID) -> StoredBooking | None:
         row = self._session.get(BookingTransactionRow, transaction_id)
         return to_stored(row) if row else None
+
+    def get_for_update(self, transaction_id: UUID) -> StoredBooking | None:
+        """Read under a row lock: serialises every writer of this booking until commit."""
+        row = self._session.scalars(
+            select(BookingTransactionRow)
+            .where(BookingTransactionRow.transaction_id == transaction_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        ).one_or_none()
+        return to_stored(row) if row else None
+
+    def set_schedule(
+        self,
+        transaction_id: UUID,
+        *,
+        next_action_at: datetime | None,
+        reconcile_attempts: int | None = None,
+        manual_review_reason: str | None | type[...] = ...,
+    ) -> None:
+        """Scheduling/review metadata only; does not touch status or version."""
+        values: dict[str, object] = {"next_action_at": next_action_at}
+        if reconcile_attempts is not None:
+            values["reconcile_attempts"] = reconcile_attempts
+        if manual_review_reason is not ...:
+            values["manual_review_reason"] = manual_review_reason
+        result = self._session.execute(
+            update(BookingTransactionRow)
+            .where(BookingTransactionRow.transaction_id == transaction_id)
+            .values(**values)
+        )
+        if result.rowcount != 1:  # type: ignore[attr-defined]
+            raise BookingNotFoundError(str(transaction_id))
+        self._session.expire_all()
+
+    def claim_for_action(self, transaction_id: UUID, *, now: datetime, until: datetime) -> bool:
+        """Lease the next poll/reconciliation step. Exactly one concurrent caller wins."""
+        result = self._session.execute(
+            update(BookingTransactionRow)
+            .where(
+                BookingTransactionRow.transaction_id == transaction_id,
+                BookingTransactionRow.manual_review_reason.is_(None),
+                or_(
+                    BookingTransactionRow.next_action_at.is_(None),
+                    BookingTransactionRow.next_action_at <= now,
+                ),
+            )
+            .values(next_action_at=until)
+        )
+        self._session.expire_all()
+        return result.rowcount == 1  # type: ignore[attr-defined]
+
+    def list_due(self, now: datetime, statuses: list[str], limit: int) -> list[UUID]:
+        rows = self._session.scalars(
+            select(BookingTransactionRow.transaction_id)
+            .where(
+                BookingTransactionRow.status.in_(statuses),
+                BookingTransactionRow.manual_review_reason.is_(None),
+                or_(
+                    BookingTransactionRow.next_action_at.is_(None),
+                    BookingTransactionRow.next_action_at <= now,
+                ),
+            )
+            .order_by(BookingTransactionRow.updated_at)
+            .limit(limit)
+        )
+        return list(rows)
 
     def update(
         self,

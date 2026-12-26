@@ -1,4 +1,4 @@
-# Database Schema (PostgreSQL 16, migration `0001`)
+# Database Schema (PostgreSQL 16, migrations `0001`, `0002`)
 
 Source of truth: `alembic/versions/0001_initial_schema.py`. `infrastructure/db/orm.py` mirrors it; `test_migrations.py` fails if they drift (columns, indexes, unique and foreign keys).
 
@@ -61,3 +61,46 @@ Implications:
 
 ## Sensitive data
 Event metadata is validated: JSON only (no floats) and keys that look like secrets or payment data (`password`, `token`, `authorization`, `card_number`, `cvv`, `pan`, `iban`, ...) are rejected. This is best-effort key matching, not a data-loss-prevention system. `request_payload` is stored verbatim: **callers must not put card data or credentials in it.**
+
+
+## Migration `0003`: request expiry and finality
+Source: `alembic/versions/0003_request_expiry.py`.
+
+| Column (`provider_operations`) | Purpose |
+|---|---|
+| `request_expires_at` | the cooperative-deadline instant sent with the attempt (`dispatched_at + client_deadline`); overwritten at each claim, cleared when the operation returns to INTENT |
+| `finality_at` | `request_expires_at + request_expiry_tolerance`, set **only** when the provider declares `enforces_request_expiry` and the operation is a write; NULL otherwise. The durable basis for "this attempt can no longer execute" |
+
+CHECKs: `ck_provider_operations_request_expiry` (`request_expires_at` requires `dispatched_at`, and is not earlier than it); `ck_provider_operations_finality` (`finality_at` requires `request_expires_at`, and is not earlier than it).
+
+**Downgrade limitation / data loss:** `alembic downgrade 0002` drops both columns and discards every attempt's recorded finality. Afterwards Atlas could no longer prove that an uncertain write cannot execute, so operations that were uncertain while 0003 was applied may need manual review. A reversible migration in the test suite does not make a production downgrade safe: do not downgrade a database holding live bookings without first resolving or parking all uncertain operations.
+
+## Migration `0002`: orchestration support
+Source: `alembic/versions/0002_orchestration.py`. Reversible (`alembic downgrade 0001`).
+
+### `provider_operations`: new columns
+| Column | Purpose |
+|---|---|
+| `reported_state` | provider-reported booking state of a successful lookup (`PENDING`/`CONFIRMED`/`FAILED`); CHECK: only on a `SUCCEEDED` `QUERY_STATUS` |
+| `dispatched_at` | set when claimed for sending; `NULL` = intent not yet sent |
+| `lease_expires_at` | end of the in-flight lease; CHECK: requires `dispatched_at` |
+| `side_effect_certainty` | `NOT_EXECUTED` / `MAYBE_EXECUTED` / `EXECUTED` (CHECK) |
+| `next_attempt_at` | backoff for a retry of a provably-not-executed operation |
+| `manual_review_reason` | parks the operation (claims require `NULL`) |
+| `retry_round_start` | attempts before the current retry budget; CHECK `0 <= retry_round_start <= attempt_count` |
+| `subject_operation_id` | for a lookup: the write it is about; **composite FK** `(transaction_id, subject_operation_id)` keeps it within the same booking |
+| `response_summary` | sanitised JSON: outcome, orphan flag, re-arm / release / late-response history. **Merged, never replaced** |
+
+Other CHECKs: `dispatched_at >= created_at`.
+
+State encoding (no extra status column): *intent* = `PENDING` and `dispatched_at IS NULL`; *in flight* = `PENDING` and `dispatched_at IS NOT NULL`.
+
+Indexes (partial): `uq_provider_operations_one_unresolved_write` (**UNIQUE per booking where `status = 'PENDING'` and type is not `QUERY_STATUS`**: the database-level guard against two unresolved writes), `ix_provider_operations_dispatchable`, `ix_provider_operations_in_flight`.
+
+### `booking_transactions`: new columns
+`next_action_at` (next poll/reconciliation step; doubles as a lease via compare-and-set), `reconcile_attempts` (consecutive inconclusive lookups, CHECK `>= 0`), `manual_review_reason`. These are scheduling metadata: changing them does **not** bump `version` and emits no event. Partial index `ix_booking_transactions_due (status, next_action_at) WHERE manual_review_reason IS NULL`.
+
+### Other
+- Event `BOOKING_CREATED`/`STATE_TRANSITION` shape CHECK and the append-only trigger are unchanged. `transaction_events.provider_operation_id` keeps its composite FK, so an event can only cite an operation of its own booking.
+- `has_dispatched` (any operation with `attempt_count > 0`) feeds the domain's "no local fail/cancel once dispatched" rule.
+- The M1 constraint that all FKs are `RESTRICT` still holds; no history is ever cascaded away.

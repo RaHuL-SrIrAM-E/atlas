@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 from atlas.domain.models import BookingEvent
 from atlas.infrastructure.db.canonical import ensure_no_sensitive_keys, validate_json
 from atlas.infrastructure.db.orm import TransactionEventRow
-from atlas.infrastructure.db.records import StoredEvent
+from atlas.application.records import StoredEvent
 from atlas.infrastructure.db.repositories._errors import translate_integrity_errors
 
 

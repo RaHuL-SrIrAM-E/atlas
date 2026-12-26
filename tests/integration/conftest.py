@@ -64,3 +64,10 @@ def _wipe(engine: Engine) -> None:
         conn.execute(text("ALTER TABLE transaction_events DISABLE TRIGGER USER"))
         conn.execute(text(f"TRUNCATE {TABLES}"))
         conn.execute(text("ALTER TABLE transaction_events ENABLE TRIGGER USER"))
+
+
+@pytest.fixture
+def harness(session_factory: sessionmaker[Session]):  # type: ignore[no-untyped-def]
+    from tests.harness import Harness
+
+    return Harness.build(session_factory)

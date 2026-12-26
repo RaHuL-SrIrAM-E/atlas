@@ -11,6 +11,7 @@ from atlas.domain.models import (
     ProviderOperation,
     ProviderOperationStatus as OpStatus,
     ProviderOperationType as OpType,
+    ReportedState,
     to_utc,
 )
 from atlas.domain.states import ALLOWED_TRANSITIONS, BookingStatus as S
@@ -37,7 +38,6 @@ class TransitionResult(NamedTuple):
     event: BookingEvent
 
 
-_CONFIRM_TYPES = frozenset({OpType.CONFIRM_BOOKING, OpType.QUERY_STATUS})
 # CANCEL_BOOKING is excluded: a refused cancellation says the booking may still exist.
 _FAILURE_TYPES = frozenset(
     {OpType.CREATE_TRIP, OpType.INITIATE_CHECKOUT, OpType.CONFIRM_BOOKING, OpType.QUERY_STATUS}
@@ -54,6 +54,12 @@ def is_definitive_failure(evidence: ProviderOperation) -> bool:
         return False
     if evidence.status is OpStatus.REJECTED:
         return True
+    if (
+        evidence.type is OpType.QUERY_STATUS
+        and evidence.status is OpStatus.SUCCEEDED
+        and evidence.reported_state is ReportedState.FAILED
+    ):
+        return True  # a successful lookup in which the provider reports the booking failed
     return (
         evidence.status is OpStatus.NOT_FOUND
         and evidence.type is OpType.QUERY_STATUS
@@ -62,19 +68,33 @@ def is_definitive_failure(evidence: ProviderOperation) -> bool:
 
 
 def _check_evidence(
-    booking: BookingTransaction, target: S, evidence: ProviderOperation | None
+    booking: BookingTransaction,
+    target: S,
+    evidence: ProviderOperation | None,
+    external_operation_dispatched: bool,
 ) -> None:
+    # A *local* (evidence-free) cancel/fail is only legitimate while CREATED means "no
+    # provider operation has ever been dispatched". Once one has, it is blocked, whatever
+    # the status: the caller must present provider evidence instead.
+    local_allowed = booking.status is S.CREATED and not external_operation_dispatched
     if target is S.CONFIRMED:
-        _require(booking, evidence, _CONFIRM_TYPES, OpStatus.SUCCEEDED, "confirmation")
+        # Successful execution of the lookup is not enough: the provider must REPORT confirmed.
+        _require(
+            booking,
+            evidence,
+            {OpType.QUERY_STATUS},
+            OpStatus.SUCCEEDED,
+            "confirmation",
+            reported_state=ReportedState.CONFIRMED,
+        )
+    elif target is S.TRIP_CREATED and booking.status is S.RECONCILIATION_REQUIRED:
+        _require(booking, evidence, {OpType.CREATE_TRIP}, OpStatus.SUCCEEDED, "trip creation")
     elif target is S.CANCELLED:
-        # Invariant: in CREATED no provider side effect has occurred, so there is
-        # nothing external to cancel or verify.
-        if booking.status is S.CREATED:
+        if local_allowed:
             return
         _require(booking, evidence, {OpType.CANCEL_BOOKING}, OpStatus.SUCCEEDED, "cancellation")
     elif target is S.FAILED:
-        # Same invariant as above: a local failure before any provider call needs no evidence.
-        if booking.status is S.CREATED:
+        if local_allowed:
             return
         _require_failure(booking, evidence)
 
@@ -96,6 +116,7 @@ def _require(
     types: frozenset[OpType] | set[OpType],
     status: OpStatus,
     label: str,
+    reported_state: ReportedState | None = None,
 ) -> None:
     if evidence is None:
         raise MissingEvidenceError(f"{label} requires provider evidence")
@@ -105,6 +126,10 @@ def _require(
         raise MissingEvidenceError(f"{label} evidence has wrong operation type {evidence.type}")
     if evidence.status is not status:
         raise MissingEvidenceError(f"{label} evidence has status {evidence.status}, need {status}")
+    if reported_state is not None and evidence.reported_state is not reported_state:
+        raise MissingEvidenceError(
+            f"{label} evidence reports {evidence.reported_state}, need {reported_state}"
+        )
     if evidence.provider_reference is None:
         raise MissingEvidenceError(f"{label} evidence has no provider reference")
 
@@ -132,8 +157,13 @@ def transition(
     evidence: ProviderOperation | None = None,
     reason: str | None = None,
     event_id: UUID | None = None,
+    external_operation_dispatched: bool = False,
 ) -> TransitionResult:
-    """Validate and apply a transition; returns the new booking and its event."""
+    """Validate and apply a transition; returns the new booking and its event.
+
+    `external_operation_dispatched` tells the domain that some provider operation has been
+    dispatched for this booking (persistence knows; the frozen booking model does not).
+    """
     try:
         now = to_utc(now)
     except ValueError as exc:
@@ -142,7 +172,7 @@ def transition(
         raise InvalidTimestampError("now precedes the booking's last update")
     if target not in ALLOWED_TRANSITIONS[booking.status]:
         raise InvalidTransitionError(f"{booking.status} -> {target} is not allowed")
-    _check_evidence(booking, target, evidence)
+    _check_evidence(booking, target, evidence, external_operation_dispatched)
 
     event = build_transition_event(
         booking, target, now, reason, evidence.id if evidence else None, event_id

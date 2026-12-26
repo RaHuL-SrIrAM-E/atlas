@@ -15,3 +15,11 @@
 Details: [booking-lifecycle.md](../booking-lifecycle.md).
 
 **Consequences:** Illegal flows are unrepresentable at the domain boundary. Persistence must store the event and the new state atomically, with optimistic locking on `version` (planned).
+
+
+## Amendment (Milestone 2)
+Approved after an integration finding: the original graph could not express an uncertain trip creation.
+- Added `CREATED → OUTCOME_UNKNOWN` and `RECONCILIATION_REQUIRED → TRIP_CREATED` (the latter requires a `SUCCEEDED` `CREATE_TRIP` operation with a provider reference).
+- `CREATED` now means "no provider operation dispatched": `transition(..., external_operation_dispatched=True)` blocks evidence-free `FAILED`/`CANCELLED` in every status.
+- `ProviderOperation.reported_state` (`PENDING`/`CONFIRMED`/`FAILED`) separates the provider-reported booking state from the execution status of a lookup. `CONFIRMED` now requires a `SUCCEEDED` `QUERY_STATUS` reporting `CONFIRMED` with a provider reference; a successful lookup reporting `PENDING` cannot confirm. A successful lookup reporting `FAILED` is definitive failure evidence.
+Details: [booking-lifecycle.md](../booking-lifecycle.md).

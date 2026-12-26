@@ -15,8 +15,10 @@ Legend: **[M0]**/**[M1]** implemented in Milestone 0/1; **[Planned]** not yet im
 | F6b | Explicit `BOOKING_CREATED` event (version 0, sequence 0) | [M0] |
 | F7 | Durable booking, event and provider-operation persistence (PostgreSQL) | [M1] |
 | F8 | Idempotent booking creation (durable, concurrency-safe) | [M1]; other idempotent paths [Planned] |
-| F9 | Provider port and mock provider | [Planned] |
-| F10 | Reconciliation of incomplete transactions | [Planned] |
+| F9 | Provider port and mock provider | [M2] |
+| F10 | Reconciliation of incomplete transactions (`run_once()`) | [M2]; scheduling [Planned] |
+| F10a | Booking orchestration: create, trip, checkout, confirmation, rejection, transient, timeout / uncertain outcome | [M2] |
+| F10b | Intent persisted before every external side effect; lease + compare-and-set dispatch | [M2] |
 | F11 | HTTP API | [Planned] |
 
 ## Non-functional
@@ -25,6 +27,6 @@ Legend: **[M0]**/**[M1]** implemented in Milestone 0/1; **[Planned]** not yet im
 | N1 | Domain independent of FastAPI, SQLAlchemy and providers (enforced by test) | [M0] |
 | N2 | Timezone-aware (UTC) timestamps; deterministic, clock-injected logic | [M0] |
 | N3 | Type hints and Pydantic validation | [M0] |
-| N4 | No blind retries of non-idempotent operations | [Planned] |
+| N4 | No blind retries of non-idempotent operations | [M2] |
 | N5 | Append-only event history | [M1] (repository API + DB trigger) |
-| N6 | Recovery after application restart | [Planned] |
+| N6 | Recovery after application restart | [M2] (explicit `run_once()`) |

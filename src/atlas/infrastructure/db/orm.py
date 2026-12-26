@@ -24,10 +24,12 @@ from sqlalchemy import (
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
+from atlas.application.provider import SideEffectCertainty
 from atlas.domain.models import (
     BookingEventType,
     ProviderOperationStatus,
     ProviderOperationType,
+    ReportedState,
 )
 from atlas.domain.states import BookingStatus
 
@@ -51,9 +53,24 @@ class BookingTransactionRow(Base):
     request_payload: Mapped[dict[str, Any]] = mapped_column(JSONB)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    # Scheduling / manual-review metadata (migration 0002). Not part of the lifecycle version.
+    next_action_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    reconcile_attempts: Mapped[int] = mapped_column(Integer, server_default=text("0"))
+    manual_review_reason: Mapped[str | None] = mapped_column(Text)
 
     __table_args__ = (
         CheckConstraint(_in("status", BookingStatus), name="ck_booking_transactions_status"),
+        CheckConstraint("reconcile_attempts >= 0", name="ck_booking_transactions_reconcile_attempts"),
+        CheckConstraint(
+            "manual_review_reason IS NULL OR length(manual_review_reason) > 0",
+            name="ck_booking_transactions_manual_review",
+        ),
+        Index(
+            "ix_booking_transactions_due",
+            "status",
+            "next_action_at",
+            postgresql_where=text("manual_review_reason IS NULL"),
+        ),
         CheckConstraint("version >= 0", name="ck_booking_transactions_version"),
         CheckConstraint("updated_at >= created_at", name="ck_booking_transactions_timestamps"),
         CheckConstraint("length(provider) > 0", name="ck_booking_transactions_provider"),
@@ -120,10 +137,88 @@ class ProviderOperationRow(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Migration 0002: dispatch coordination, retry and review state.
+    reported_state: Mapped[str | None] = mapped_column(String(16))
+    dispatched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    request_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    finality_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    side_effect_certainty: Mapped[str | None] = mapped_column(String(16))
+    next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    manual_review_reason: Mapped[str | None] = mapped_column(Text)
+    retry_round_start: Mapped[int] = mapped_column(Integer, server_default=text("0"))
+    subject_operation_id: Mapped[UUID | None] = mapped_column(Uuid)
+    response_summary: Mapped[dict[str, Any]] = mapped_column(
+        JSONB, server_default=text("'{}'::jsonb")
+    )
 
     __table_args__ = (
         UniqueConstraint(
             "transaction_id", "provider_request_id", name="uq_provider_operations_request"
+        ),
+        ForeignKeyConstraint(
+            ["transaction_id", "subject_operation_id"],
+            ["provider_operations.transaction_id", "provider_operations.operation_id"],
+            name="fk_provider_operations_subject_same_transaction",
+            ondelete="RESTRICT",
+        ),
+        CheckConstraint(
+            "reported_state IS NULL OR " + _in("reported_state", ReportedState),
+            name="ck_provider_operations_reported_state",
+        ),
+        CheckConstraint(
+            "reported_state IS NULL OR (operation_type = 'QUERY_STATUS' AND status = 'SUCCEEDED')",
+            name="ck_provider_operations_reported_context",
+        ),
+        CheckConstraint(
+            "side_effect_certainty IS NULL OR " + _in("side_effect_certainty", SideEffectCertainty),
+            name="ck_provider_operations_certainty",
+        ),
+        CheckConstraint(
+            "lease_expires_at IS NULL OR dispatched_at IS NOT NULL",
+            name="ck_provider_operations_lease",
+        ),
+        CheckConstraint(
+            "dispatched_at IS NULL OR dispatched_at >= created_at",
+            name="ck_provider_operations_dispatched",
+        ),
+        CheckConstraint(
+            "request_expires_at IS NULL OR "
+            "(dispatched_at IS NOT NULL AND request_expires_at >= dispatched_at)",
+            name="ck_provider_operations_request_expiry",
+        ),
+        CheckConstraint(
+            "finality_at IS NULL OR "
+            "(request_expires_at IS NOT NULL AND finality_at >= request_expires_at)",
+            name="ck_provider_operations_finality",
+        ),
+        CheckConstraint(
+            "retry_round_start >= 0 AND retry_round_start <= attempt_count",
+            name="ck_provider_operations_retry_round",
+        ),
+        CheckConstraint(
+            "manual_review_reason IS NULL OR length(manual_review_reason) > 0",
+            name="ck_provider_operations_manual_review",
+        ),
+        # At most one unresolved (intent or in-flight) write per booking: DB-level guard
+        # against dispatching the same booking step twice.
+        Index(
+            "uq_provider_operations_one_unresolved_write",
+            "transaction_id",
+            unique=True,
+            postgresql_where=text("status = 'PENDING' AND operation_type <> 'QUERY_STATUS'"),
+        ),
+        Index(
+            "ix_provider_operations_dispatchable",
+            "next_attempt_at",
+            postgresql_where=text(
+                "status = 'PENDING' AND dispatched_at IS NULL AND manual_review_reason IS NULL"
+            ),
+        ),
+        Index(
+            "ix_provider_operations_in_flight",
+            "lease_expires_at",
+            postgresql_where=text("status = 'PENDING' AND dispatched_at IS NOT NULL"),
         ),
         # Target of the composite FK from transaction_events.
         UniqueConstraint(

@@ -2,7 +2,7 @@
 
 Atlas orchestrates multi-step bookings against external providers whose calls can time out or return ambiguous results. It never guesses: an uncertain outcome is recorded as uncertain and reconciled.
 
-**Status: Milestone 1.** Done: domain foundation (states, evidence-gated transitions, events) and PostgreSQL persistence (transactions, events, provider operations, idempotent creation, migrations). Not yet: orchestration, reconciliation, provider integration, HTTP API.
+**Status: Milestone 2.** Done: domain foundation, PostgreSQL persistence with idempotent creation, and the booking orchestration engine (provider port, mock provider, three-phase dispatch, uncertain-outcome handling, reconciliation via `run_once()`). Not yet: HTTP API, real providers, background workers, cancellation.
 
 ## Local development
 
@@ -39,5 +39,5 @@ Without `ATLAS_TEST_DATABASE_URL`, integration tests are **skipped**, and pytest
 ## Docs
 - [Problem statement](docs/problem-statement.md), [Requirements](docs/requirements.md)
 - [Architecture](docs/architecture.md), [Booking lifecycle](docs/booking-lifecycle.md)
-- [Database schema](docs/database-schema.md), [Idempotency & concurrency](docs/idempotency.md)
-- ADRs: [001 modular monolith](docs/decisions/ADR-001-modular-monolith.md), [002 state machine](docs/decisions/ADR-002-state-machine.md), [003 persistence](docs/decisions/ADR-003-persistence.md), [004 idempotency & concurrency](docs/decisions/ADR-004-idempotency-and-concurrency.md)
+- [Database schema](docs/database-schema.md), [Idempotency & concurrency](docs/idempotency.md), [Failure handling](docs/failure-handling.md)
+- ADRs: [001 modular monolith](docs/decisions/ADR-001-modular-monolith.md), [002 state machine](docs/decisions/ADR-002-state-machine.md), [003 persistence](docs/decisions/ADR-003-persistence.md), [004 idempotency & concurrency](docs/decisions/ADR-004-idempotency-and-concurrency.md), [005 orchestration](docs/decisions/ADR-005-orchestration.md), [006 external side effects](docs/decisions/ADR-006-external-side-effects-and-uncertainty.md)
