@@ -104,6 +104,9 @@ Persisted time (lease starts and expiries, schedules, lifecycle timestamps) come
 ## Concurrency
 Booking row lock (`SELECT … FOR UPDATE`) for intent creation and result recording; compare-and-set `claim`; a partial unique index allowing one unresolved write per booking; `claim_for_action` lease for polling and reconciliation; `UNIQUE(transaction_id, provider_request_id)`. See [idempotency.md](idempotency.md) for creation.
 
+## Audit trail of manual review
+Parking and releasing are recorded in the append-only `transaction_annotations` stream ([ADR-008](decisions/ADR-008-annotation-audit-trail.md)): `MANUAL_REVIEW_PARKED` (reason, source, operation) and `MANUAL_REVIEW_RELEASED` (previous reason, released operations), written in the same transaction as the decision. `BookingView.history` merges them with the lifecycle events in a deterministic causal order.
+
 ## Known limitations
 - **Hardening in progress** (see the approved plan): `run_once()` does not yet drive bookings stuck in `CREATED` / `TRIP_CREATED` (I4); one failing item can still abort a pass (I3); contradictory provider answers, operator resolutions of a parked uncertain write, separate trip/checkout references, single in-flight lookup, claim-time booking-state validation and a polling deadline are not implemented yet (I2, I5-I8).
 - A provider that declares no request expiry and no idempotency ends every uncertain write in manual review. That is intended.

@@ -11,7 +11,10 @@ from sqlalchemy.orm import Session, sessionmaker
 from atlas.infrastructure.db.engine import create_db_engine, create_session_factory
 
 ROOT = Path(__file__).resolve().parents[2]
-TABLES = "transaction_events, provider_operations, idempotency_records, booking_transactions"
+TABLES = (
+    "transaction_annotations, transaction_events, provider_operations, "
+    "idempotency_records, booking_transactions"
+)
 
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
@@ -62,7 +65,9 @@ def _wipe(engine: Engine) -> None:
     """Test-only cleanup. The append-only trigger is disabled just for the TRUNCATE."""
     with engine.begin() as conn:
         conn.execute(text("ALTER TABLE transaction_events DISABLE TRIGGER USER"))
+        conn.execute(text("ALTER TABLE transaction_annotations DISABLE TRIGGER USER"))
         conn.execute(text(f"TRUNCATE {TABLES}"))
+        conn.execute(text("ALTER TABLE transaction_annotations ENABLE TRIGGER USER"))
         conn.execute(text("ALTER TABLE transaction_events ENABLE TRIGGER USER"))
 
 

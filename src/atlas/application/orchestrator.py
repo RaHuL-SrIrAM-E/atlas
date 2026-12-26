@@ -4,11 +4,12 @@ Every provider call goes through OperationDispatcher. Any process may call advan
 correctness comes from row locks + compare-and-set, not from ownership.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 from uuid import UUID
 
 from atlas.application.dispatcher import DispatchOutcome, OperationDispatcher, apply_transition
+from atlas.application.history import HistoryEntry, merge_history
 from atlas.application.lookups import LookupKind, open_lookup_intent
 from atlas.application.ports import (
     Checkpoint,
@@ -18,6 +19,7 @@ from atlas.application.ports import (
 from atlas.application.provider import BookingProvider
 from atlas.application.records import CreateOutcome, StoredBooking, StoredEvent, StoredOperation
 from atlas.domain.models import (
+    BookingAnnotation,
     ProviderOperation,
     ProviderOperationStatus as OpStatus,
     ProviderOperationType as OpType,
@@ -34,6 +36,12 @@ class BookingView:
     booking: StoredBooking
     operations: list[StoredOperation]
     events: list[StoredEvent]
+    annotations: list[BookingAnnotation] = field(default_factory=list)
+
+    @property
+    def history(self) -> list[HistoryEntry]:
+        """Lifecycle events and annotations in one deterministic, causal order."""
+        return merge_history(self.events, self.annotations)
 
     @property
     def needs_manual_review(self) -> bool:
@@ -84,6 +92,7 @@ class BookingOrchestrator:
                 sb,
                 u.operations.list_for_transaction(booking_id),
                 u.events.list_for_transaction(booking_id),
+                u.annotations.list_for_transaction(booking_id),
             )
 
     # ------------------------------------------------------------------ steps

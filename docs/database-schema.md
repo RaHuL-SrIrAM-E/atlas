@@ -63,6 +63,24 @@ Implications:
 Event metadata is validated: JSON only (no floats) and keys that look like secrets or payment data (`password`, `token`, `authorization`, `card_number`, `cvv`, `pan`, `iban`, ...) are rejected. This is best-effort key matching, not a data-loss-prevention system. `request_payload` is stored verbatim: **callers must not put card data or credentials in it.**
 
 
+## Migration `0004`: `transaction_annotations` (append-only audit of operational decisions)
+Source: `alembic/versions/0004_transaction_annotations.py`. Design: [ADR-008](decisions/ADR-008-annotation-audit-trail.md).
+
+| Column | Notes |
+|---|---|
+| `annotation_id` | PK |
+| `transaction_id` | FK to `booking_transactions`, `RESTRICT` |
+| `sequence` | per booking, gapless, `UNIQUE(transaction_id, sequence)`, CHECK `>= 1`; allocated under the booking row lock |
+| `kind` | CHECK in the `AnnotationKind` values |
+| `booking_status`, `booking_version` | status and version current when written (CHECK status valid, version `>= 0`); `booking_version` orders the annotation against lifecycle events |
+| `operation_id` | optional; **composite FK** `(transaction_id, operation_id)` to `provider_operations`, so the operation must belong to the same booking |
+| `detail` | JSONB, CHECK `jsonb_typeof = 'object'`; no sensitive keys, no floats (checked in the repository) |
+| `occurred_at` | database time |
+
+Append-only: `BEFORE UPDATE OR DELETE` row trigger and `BEFORE TRUNCATE` statement trigger (function `atlas_forbid_annotation_mutation`). A booking with annotations cannot be deleted (`RESTRICT`).
+
+**Downgrade limitation / data loss:** `alembic downgrade 0003` executes `DROP TABLE transaction_annotations`, which **permanently destroys every annotation** (who parked or released which booking and why); append-only triggers do not protect against DROP. Bookings, events and operations are untouched, and a parked booking stays parked, but the record of the decision is gone. Verified on the disposable test database (1 annotation before, table absent after, booking kept). A reversible test migration does not make a production downgrade safe: export the table before ever downgrading a database with live bookings.
+
 ## Migration `0003`: request expiry and finality
 Source: `alembic/versions/0003_request_expiry.py`.
 

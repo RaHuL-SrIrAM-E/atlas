@@ -2,7 +2,7 @@
 
 from datetime import datetime, timezone
 from enum import StrEnum
-from typing import Annotated, Self
+from typing import Annotated, Any, Self
 from uuid import UUID, uuid4
 
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
@@ -143,3 +143,38 @@ class BookingEvent(BaseModel):
         elif self.sequence < 1 or self.from_status is None:
             raise ValueError("STATE_TRANSITION needs sequence >= 1 and a from_status")
         return self
+
+
+class AnnotationKind(StrEnum):
+    """Operational decisions that are NOT lifecycle transitions (see ADR-008)."""
+
+    MANUAL_REVIEW_PARKED = "MANUAL_REVIEW_PARKED"
+    MANUAL_REVIEW_RELEASED = "MANUAL_REVIEW_RELEASED"
+    CONTRADICTION_DETECTED = "CONTRADICTION_DETECTED"
+    LATE_RESPONSE_CONTRADICTS_STATE = "LATE_RESPONSE_CONTRADICTS_STATE"
+    OPERATOR_RESOLUTION = "OPERATOR_RESOLUTION"
+    OPERATION_SUPERSEDED = "OPERATION_SUPERSEDED"
+    POLLING_DEADLINE_EXCEEDED = "POLLING_DEADLINE_EXCEEDED"
+    RECOVERY_ITEM_FAILED = "RECOVERY_ITEM_FAILED"
+
+
+class BookingAnnotation(BaseModel):
+    """Append-only record of an operational decision about a booking.
+
+    Lifecycle history stays in `BookingEvent` (sequence == version, one per transition).
+    An annotation never changes the booking's status or version; it records the status and
+    `booking_version` that were current when it was written. That version is what orders it
+    against lifecycle events, so ordering never depends on timestamps.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    id: UUID = Field(default_factory=uuid4)
+    booking_id: UUID
+    sequence: int = Field(ge=1)  # per-booking, gapless, allocated under the booking row lock
+    kind: AnnotationKind
+    booking_status: BookingStatus
+    booking_version: int = Field(ge=0)
+    operation_id: UUID | None = None
+    detail: dict[str, Any] = Field(default_factory=dict)
+    occurred_at: AwareDatetime

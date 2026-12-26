@@ -51,6 +51,8 @@ application/
   reconciliation.py ReconciliationService.run_once()
   manual_review.py  release_from_manual_review(): hook for future explicit recovery
   retry.py          ExponentialBackoff (a RetryPolicy)
+  audit.py          helpers that record manual-review park / release as annotations
+  history.py        merge_history(): deterministic causal merge of events and annotations
 ```
 The application depends on **ports**, never on SQLAlchemy or a concrete provider. `infrastructure/db/unit_of_work.py` implements `UnitOfWork`; `infrastructure/providers/mock.py` implements `BookingProvider`. `application/records.py` moved here from `infrastructure/db/` so the ports can name their data types.
 

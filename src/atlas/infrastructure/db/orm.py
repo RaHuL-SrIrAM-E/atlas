@@ -26,6 +26,7 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from atlas.application.provider import SideEffectCertainty
 from atlas.domain.models import (
+    AnnotationKind,
     BookingEventType,
     ProviderOperationStatus,
     ProviderOperationType,
@@ -290,5 +291,49 @@ class TransactionEventRow(Base):
         ),
         CheckConstraint(
             "jsonb_typeof(metadata) = 'object'", name="ck_transaction_events_metadata"
+        ),
+    )
+
+
+class TransactionAnnotationRow(Base):
+    """Append-only operational decisions (park, release, contradiction, ...). See ADR-008."""
+
+    __tablename__ = "transaction_annotations"
+
+    annotation_id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    transaction_id: Mapped[UUID] = mapped_column(
+        Uuid,
+        ForeignKey(
+            "booking_transactions.transaction_id",
+            name="fk_transaction_annotations_transaction",
+            ondelete="RESTRICT",
+        ),
+    )
+    sequence: Mapped[int] = mapped_column(Integer)
+    kind: Mapped[str] = mapped_column(String(40))
+    booking_status: Mapped[str] = mapped_column(String(32))
+    booking_version: Mapped[int] = mapped_column(Integer)
+    operation_id: Mapped[UUID | None] = mapped_column(Uuid)
+    detail: Mapped[dict[str, Any]] = mapped_column(JSONB, server_default=text("'{}'::jsonb"))
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+    __table_args__ = (
+        UniqueConstraint("transaction_id", "sequence", name="uq_transaction_annotations_sequence"),
+        # MATCH SIMPLE: only enforced when operation_id is set; then the operation must belong
+        # to the SAME booking.
+        ForeignKeyConstraint(
+            ["transaction_id", "operation_id"],
+            ["provider_operations.transaction_id", "provider_operations.operation_id"],
+            name="fk_transaction_annotations_operation_same_transaction",
+            ondelete="RESTRICT",
+        ),
+        CheckConstraint(_in("kind", AnnotationKind), name="ck_transaction_annotations_kind"),
+        CheckConstraint(
+            _in("booking_status", BookingStatus), name="ck_transaction_annotations_status"
+        ),
+        CheckConstraint("sequence >= 1", name="ck_transaction_annotations_sequence"),
+        CheckConstraint("booking_version >= 0", name="ck_transaction_annotations_version"),
+        CheckConstraint(
+            "jsonb_typeof(detail) = 'object'", name="ck_transaction_annotations_detail"
         ),
     )

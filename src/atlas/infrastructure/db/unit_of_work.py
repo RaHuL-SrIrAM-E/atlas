@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from atlas.application.records import CreateOutcome
 from atlas.infrastructure.db.idempotency import create_idempotent
 from atlas.infrastructure.db.repositories import (
+    AnnotationRepository,
     BookingRepository,
     EventRepository,
     OperationRepository,
@@ -43,6 +44,7 @@ class SqlAlchemyUnitOfWork:
     bookings: BookingRepository
     events: EventRepository
     operations: OperationRepository
+    annotations: AnnotationRepository
 
     def __init__(
         self, factory: sessionmaker[Session], time_source: TimeSource | None = None
@@ -56,6 +58,7 @@ class SqlAlchemyUnitOfWork:
         self.bookings = BookingRepository(self._session)
         self.events = EventRepository(self._session)
         self.operations = OperationRepository(self._session)
+        self.annotations = AnnotationRepository(self._session)
         return self
 
     def __exit__(

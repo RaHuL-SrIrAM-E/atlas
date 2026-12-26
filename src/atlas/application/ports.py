@@ -9,6 +9,8 @@ from uuid import UUID
 from atlas.application.provider import SideEffectCertainty
 from atlas.application.records import CreateOutcome, StoredBooking, StoredEvent, StoredOperation
 from atlas.domain.models import (
+    AnnotationKind,
+    BookingAnnotation,
     BookingEvent,
     BookingTransaction,
     ProviderOperation,
@@ -58,6 +60,22 @@ class BookingStore(Protocol):
     ) -> None: ...
     def claim_for_action(self, transaction_id: UUID, *, now: datetime, until: datetime) -> bool: ...
     def list_due(self, now: datetime, statuses: list[str], limit: int) -> list[UUID]: ...
+
+
+class AnnotationStore(Protocol):
+    """Append-only operational decisions. `append` takes the booking row lock itself."""
+
+    def append(
+        self,
+        booking_id: UUID,
+        kind: AnnotationKind,
+        *,
+        now: datetime,
+        operation_id: UUID | None = None,
+        detail: Mapping[str, Any] | None = None,
+        annotation_id: UUID | None = None,
+    ) -> BookingAnnotation: ...
+    def list_for_transaction(self, booking_id: UUID) -> list[BookingAnnotation]: ...
 
 
 class EventStore(Protocol):
@@ -124,6 +142,7 @@ class UnitOfWork(Protocol):
     bookings: BookingStore
     events: EventStore
     operations: OperationStore
+    annotations: AnnotationStore
 
     def __enter__(self) -> Self: ...
     def now(self) -> datetime:

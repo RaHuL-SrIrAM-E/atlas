@@ -6,6 +6,7 @@ from enum import StrEnum
 from typing import Any
 from uuid import UUID
 
+from atlas.application.audit import record_manual_review_park
 from atlas.application.interpreter import (
     DecisionContext,
     Effects,
@@ -80,11 +81,9 @@ def open_lookup_intent(
                 ]
                 uncertain = settled
             if not uncertain:
-                u.bookings.set_schedule(
-                    booking_id,
-                    next_action_at=None,
-                    manual_review_reason="reconciliation required but no uncertain operation found",
-                )
+                reason = "reconciliation required but no uncertain operation found"
+                u.bookings.set_schedule(booking_id, next_action_at=None, manual_review_reason=reason)
+                record_manual_review_park(u, booking_id, reason, now=now, source="lookup")
                 return LookupIntent(LookupKind.RESOLVED_WITHOUT_LOOKUP)
             subject = uncertain[0]
         else:
@@ -143,3 +142,12 @@ def _apply_without_lookup(u: Any, booking_id: UUID, subject: Any, e: Effects, no
         reconcile_attempts=e.reconcile_attempts,
         manual_review_reason=e.booking_manual_review if e.booking_manual_review else ...,
     )
+    if e.booking_manual_review:
+        record_manual_review_park(
+            u,
+            booking_id,
+            e.booking_manual_review,
+            now=now,
+            source="lookup",
+            operation_id=subject.operation.id if subject is not None else None,
+        )

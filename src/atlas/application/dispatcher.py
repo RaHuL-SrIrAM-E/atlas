@@ -12,6 +12,7 @@ from datetime import timedelta
 from enum import StrEnum
 from typing import Any
 
+from atlas.application.audit import record_manual_review_park
 from atlas.application.interpreter import (
     Decision,
     DecisionContext,
@@ -344,4 +345,13 @@ class OperationDispatcher:
                 next_action_at=None if e.next_action_delay is None else now + e.next_action_delay,
                 reconcile_attempts=e.reconcile_attempts,
                 manual_review_reason=e.booking_manual_review if e.booking_manual_review else ...,
+            )
+        if e.booking_manual_review:
+            record_manual_review_park(
+                u,
+                booking_id,
+                e.booking_manual_review,
+                now=now,
+                source="dispatcher",
+                operation_id=op.operation.id,
             )

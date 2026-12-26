@@ -31,3 +31,8 @@ class IdempotencyConflictError(PersistenceError):
 
 class InvalidPayloadError(PersistenceError, ValueError):
     """Payload or metadata is not canonicalisable (floats, NaN, non-JSON types, ...)."""
+
+
+class InvalidAnnotationError(PersistenceError, ValueError):
+    """An annotation would be written out of order (its time precedes the booking's last change
+    or the previous annotation). Timestamps are validated strictly, never clamped."""
