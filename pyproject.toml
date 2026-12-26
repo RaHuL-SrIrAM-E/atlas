@@ -8,6 +8,8 @@ dependencies = [
     "fastapi>=0.115",
     "pydantic>=2.7",
     "sqlalchemy>=2.0",
+    "psycopg[binary]==3.3.11",
+    "alembic==1.20.1",
 ]
 
 [project.optional-dependencies]
@@ -23,3 +25,5 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+addopts = "-ra"
+markers = ["integration: needs a real PostgreSQL (ATLAS_TEST_DATABASE_URL)"]

@@ -1,0 +1,33 @@
+"""Persistence-level errors."""
+
+
+class PersistenceError(Exception):
+    """Base class."""
+
+
+class ConcurrentModificationError(PersistenceError):
+    """Optimistic concurrency check failed: the stored version is not the expected one."""
+
+
+class BookingNotFoundError(PersistenceError):
+    pass
+
+
+class OperationNotFoundError(PersistenceError):
+    pass
+
+
+class DuplicateRecordError(PersistenceError):
+    """A uniqueness constraint rejected the insert (id, event sequence, provider request id)."""
+
+
+class ForeignKeyViolationError(PersistenceError):
+    """A foreign key rejected the insert (missing or cross-transaction parent)."""
+
+
+class IdempotencyConflictError(PersistenceError):
+    """The idempotency key was already used with a different request payload."""
+
+
+class InvalidPayloadError(PersistenceError, ValueError):
+    """Payload or metadata is not canonicalisable (floats, NaN, non-JSON types, ...)."""

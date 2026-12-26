@@ -1,9 +1,14 @@
 # ADR-003: PostgreSQL persistence via SQLAlchemy 2.x
 
-**Status:** Accepted (direction); **not implemented in Milestone 0**
+**Status:** Accepted; implemented in Milestone 1
 
-**Decision:** Persist bookings, append-only events and provider operations in PostgreSQL using SQLAlchemy 2.x. Persistence code lives in `infrastructure/` and maps to, but is separate from, domain models.
+**Decision:**
+- PostgreSQL 16 with SQLAlchemy 2.x (sync) and psycopg 3; Alembic for migrations (`alembic/`), URL from `ATLAS_DATABASE_URL`.
+- ORM classes live in `infrastructure/db/orm.py` and are separate from domain models. Repositories map rows to the frozen domain objects and return infrastructure wrappers (`StoredBooking`, `StoredEvent`, `StoredOperation`) for persistence-only fields (provider, provider_reference, request_payload, attempt_count, last_error, event metadata). The domain was not modified.
+- One DB transaction per business change; repositories never commit; `session_scope` owns the boundary.
+- READ COMMITTED + constraints + optimistic `version` (details: [idempotency.md](../idempotency.md)).
+- Events are append-only, enforced by repository API **and** a database trigger ([database-schema.md](../database-schema.md)).
+- Idempotency records live in their own table with `RESTRICT` foreign keys.
+- Sync engine chosen because there is no async code yet; revisit with the API milestone.
 
-**Planned properties:** one transaction per state change (booking row + event row); optimistic concurrency on `booking.version`; unique constraint on idempotency keys; event table without UPDATE/DELETE paths.
-
-**Open:** driver choice (psycopg 3 assumed), migration tool (Alembic assumed), sync vs async engine. To be decided in the persistence milestone.
+**Consequences:** history can never be deleted by application code; a retention/purge procedure needs a future decision. The migration file, not the ORM, is authoritative; a test enforces agreement.

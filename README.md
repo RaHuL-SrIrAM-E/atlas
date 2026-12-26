@@ -2,21 +2,42 @@
 
 Atlas orchestrates multi-step bookings against external providers whose calls can time out or return ambiguous results. It never guesses: an uncertain outcome is recorded as uncertain and reconciled.
 
-**Status: Milestone 0.** Only the domain foundation (states, transition validation, events) exists. There is no API, persistence, provider integration or orchestration yet.
+**Status: Milestone 1.** Done: domain foundation (states, evidence-gated transitions, events) and PostgreSQL persistence (transactions, events, provider operations, idempotent creation, migrations). Not yet: orchestration, reconciliation, provider integration, HTTP API.
 
-## Develop
+## Local development
 
-```
+Requirements: Python 3.12+, Docker (for the test database).
+
+```bash
 python3.12 -m venv .venv
 .venv/bin/pip install -e '.[dev]'
-.venv/bin/pytest
 ```
+> macOS: if `import atlas` fails after install, the `.pth` file got the "hidden" flag: `chflags nohidden .venv/lib/python3.12/site-packages/__editable__.atlas-*.pth`.
+
+### Disposable PostgreSQL (Docker)
+```bash
+# start
+docker run -d --name atlas-test-db -e POSTGRES_USER=atlas -e POSTGRES_PASSWORD=atlas \
+  -e POSTGRES_DB=atlas_test -p 55432:5432 postgres:16
+
+# connection configuration (database name must contain "test": tests truncate tables)
+export ATLAS_DATABASE_URL=postgresql+psycopg://atlas:atlas@localhost:55432/atlas_test
+export ATLAS_TEST_DATABASE_URL=$ATLAS_DATABASE_URL
+
+# apply migrations (the test run also migrates by itself: downgrade base, upgrade head)
+.venv/bin/alembic upgrade head
+
+# run all tests: domain + unit + PostgreSQL integration
+.venv/bin/pytest
+.venv/bin/pytest -m integration        # integration tests only
+
+# clean up
+docker rm -f atlas-test-db
+```
+Without `ATLAS_TEST_DATABASE_URL`, integration tests are **skipped**, and pytest prints a red "INTEGRATION TESTS NOT RUN" banner: such a run is not complete verification.
 
 ## Docs
-- [Problem statement](docs/problem-statement.md)
-- [Requirements](docs/requirements.md)
-- [Architecture](docs/architecture.md)
-- [Booking lifecycle](docs/booking-lifecycle.md)
-- [ADR-001 Modular monolith](docs/decisions/ADR-001-modular-monolith.md)
-- [ADR-002 State machine](docs/decisions/ADR-002-state-machine.md)
-- [ADR-003 Persistence](docs/decisions/ADR-003-persistence.md)
+- [Problem statement](docs/problem-statement.md), [Requirements](docs/requirements.md)
+- [Architecture](docs/architecture.md), [Booking lifecycle](docs/booking-lifecycle.md)
+- [Database schema](docs/database-schema.md), [Idempotency & concurrency](docs/idempotency.md)
+- ADRs: [001 modular monolith](docs/decisions/ADR-001-modular-monolith.md), [002 state machine](docs/decisions/ADR-002-state-machine.md), [003 persistence](docs/decisions/ADR-003-persistence.md), [004 idempotency & concurrency](docs/decisions/ADR-004-idempotency-and-concurrency.md)

@@ -1,6 +1,6 @@
 # Requirements
 
-Legend: **[M0]** implemented in Milestone 0; **[Planned]** not yet implemented.
+Legend: **[M0]**/**[M1]** implemented in Milestone 0/1; **[Planned]** not yet implemented.
 
 ## Functional
 | ID | Requirement | Status |
@@ -13,8 +13,8 @@ Legend: **[M0]** implemented in Milestone 0; **[Planned]** not yet implemented.
 | F6 | `OUTCOME_UNKNOWN` is distinct from `FAILED` and exits only to `RECONCILIATION_REQUIRED` | [M0] |
 | F6a | `FAILED` (after provider involvement) requires definitive provider failure; timeouts, transient errors, failed lookups and non-authoritative NOT_FOUND are not definitive | [M0] |
 | F6b | Explicit `BOOKING_CREATED` event (version 0, sequence 0) | [M0] |
-| F7 | Durable booking and event persistence (PostgreSQL) | [Planned] |
-| F8 | Idempotent request handling | [Planned] |
+| F7 | Durable booking, event and provider-operation persistence (PostgreSQL) | [M1] |
+| F8 | Idempotent booking creation (durable, concurrency-safe) | [M1]; other idempotent paths [Planned] |
 | F9 | Provider port and mock provider | [Planned] |
 | F10 | Reconciliation of incomplete transactions | [Planned] |
 | F11 | HTTP API | [Planned] |
@@ -26,5 +26,5 @@ Legend: **[M0]** implemented in Milestone 0; **[Planned]** not yet implemented.
 | N2 | Timezone-aware (UTC) timestamps; deterministic, clock-injected logic | [M0] |
 | N3 | Type hints and Pydantic validation | [M0] |
 | N4 | No blind retries of non-idempotent operations | [Planned] |
-| N5 | Append-only event history | Model [M0]; storage [Planned] |
+| N5 | Append-only event history | [M1] (repository API + DB trigger) |
 | N6 | Recovery after application restart | [Planned] |
