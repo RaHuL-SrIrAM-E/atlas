@@ -20,17 +20,25 @@ from atlas.domain.states import BookingStatus as S
 
 
 def open_trip_intent(uow_factory: UnitOfWorkFactory, booking_id: UUID) -> UUID | None:
+    """None (nothing written) if the booking is parked or no longer needs this step."""
     with uow_factory() as u:
         sb = u.bookings.get_for_update(booking_id)
         assert sb is not None
+        if sb.manual_review_reason is not None:  # under the lock: a park cannot slip in
+            return None
         return _add_trip_intent(u, sb, u.now())  # time is read after the lock
 
 
 def open_checkout_intent(uow_factory: UnitOfWorkFactory, booking_id: UUID) -> UUID | None:
-    """The state change to CHECKOUT_INITIATED and the intent row commit together."""
+    """The state change to CHECKOUT_INITIATED and the intent row commit together.
+
+    None (nothing written) if the booking is parked or no longer needs this step.
+    """
     with uow_factory() as u:
         sb = u.bookings.get_for_update(booking_id)
         assert sb is not None
+        if sb.manual_review_reason is not None:  # under the lock: a park cannot slip in
+            return None
         return _add_checkout_intent(u, sb, u.now())
 
 

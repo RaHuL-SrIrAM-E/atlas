@@ -120,10 +120,12 @@ class OperationDispatcher:
     def dispatch(self, operation_id: Any) -> DispatchResult:
         caps = self._provider.capabilities
         with self._uow() as u:  # phase 2: claim
-            now = u.now()  # database time: the lease is judged by the same clock everywhere
             pending = u.operations.get(operation_id)
             if pending is None:
                 return DispatchResult(DispatchOutcome.NOT_CLAIMED)
+            # claim() needs the booking row lock; take it here so that time is read after any wait
+            u.bookings.get_for_update(pending.operation.booking_id)
+            now = u.now()  # database time: the lease is judged by the same clock everywhere
             expires_at = now + self.client_deadline
             # Finality exists ONLY if the provider declared that it enforces request expiry,
             # and only for writes (a lookup is read-only: nothing to prove).

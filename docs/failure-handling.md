@@ -46,12 +46,21 @@ Special edges:
 When a provably-`NOT_EXECUTED` operation exhausts `max_attempts`:
 - the operation stays `TRANSIENT_FAILURE` / `NOT_EXECUTED` (it is **not** relabelled uncertain) and gets `manual_review_reason`;
 - the booking gets the same `manual_review_reason`; its status is unchanged (**not** `FAILED`);
-- automatic dispatch stops: claims require `manual_review_reason IS NULL`, and parked bookings are excluded from due listings;
+- automatic dispatch stops: a claim requires `manual_review_reason IS NULL` on **both** the operation and its booking, and parked bookings are excluded from due listings;
 - all history is kept (`attempt_count`, `last_error`, events).
 
 `application/manual_review.release_from_manual_review()` is the hook for explicit future recovery (clears the flags, restarts the retry budget from the current attempt, re-arms the operation). **No API, CLI or scheduler calls it yet.**
 
 Lookups that stay inconclusive for `max_attempts` consecutive tries also set the booking's `manual_review_reason` (the booking stays in `RECONCILIATION_REQUIRED` / `AWAITING_CONFIRMATION`).
+
+### A parked booking sends nothing
+Whatever parked it, no write or status lookup of a parked booking can be claimed, including intents queued before the park, whether the caller is `advance()`, `run_once()` or the dispatcher directly. `claim` enforces this under the booking row lock:
+- **park commits first:** the claim is refused and the intent stays queued, untouched;
+- **claim commits first:** that attempt was already authorised and its call may still go out after the park commits. Its result is recorded as usual, and nothing further is claimed.
+
+`advance()` also queues nothing for a parked booking: the intent openers re-check under the same lock as the intent and any state change (status lookups are covered by `claim_for_action`). It returns the unchanged booking with `needs_manual_review` true.
+
+After `release_from_manual_review` a queued intent is claimable again.
 
 ## Crash recovery and uncertain outcomes
 `ReconciliationService.run_once()` (no background loop, scheduler, CLI or API; the caller decides when) does, in order:
@@ -64,6 +73,7 @@ Each step is bounded by `run_once(limit=...)` (default 50 items per step, at lea
 
 ### Driving `CREATED` / `TRIP_CREATED` (hardening increment I4)
 - **Idle only:** `updated_at <= now - min_idle`, with `now` from PostgreSQL. `min_idle` is a `ReconciliationService` constructor argument (default 60 s, not negative) and is checked both in the listing and under the lock. It gives a caller in the middle of `advance()` time to finish; it is not what prevents duplicate sends (the lock and claim do). `updated_at` is the last lifecycle change, so each step waits `min_idle` after the previous one.
+- **Recovery-latency trade-off:** a larger `min_idle` leaves live callers more room, but an interrupted workflow waits longer: at least `min_idle` before each write that step 4 sends, on top of the interval between `run_once` calls. A smaller value recovers sooner and makes overlapping with a slow caller (safe, but wasted work) more likely.
 - **Excluded:** parked bookings, bookings backing off (`recovery_retry_at`) or leased (`next_action_at` in the future), and any with an intent, an attempt in flight or an unresolved write. Terminal and uncertain statuses are never candidates.
 - **Re-checked under the booking row lock** (`application/intents.py`): the listing is only a hint. The intent is created under the same lock and checks as in `advance()`, and dispatch still needs the compare-and-set claim, so concurrent passes (or `advance()`) send each write once.
 - **One write per booking per step 2/4:** candidates are chosen before step 2 runs, so a trip created in step 2 gets its checkout on the next pass. A full happy path from `CREATED` takes at least three passes (trip; at least `min_idle` later, checkout; confirmation poll).
@@ -101,9 +111,7 @@ WHERE b.status IN ('CREATED', 'TRIP_CREATED', 'CHECKOUT_INITIATED')
 ORDER BY b.updated_at;
 ```
 
-For each row, confirm that the booking is still wanted. If any is not, **do not enable `run_once` yet**: there is no supported command to cancel or park it.
-
-Setting `booking_transactions.manual_review_reason` by hand keeps a booking with `has_unsent_intent = false` out of step 4, but it writes no audit annotation, and it does **not** stop an already persisted intent: step 2 checks the operation's own `manual_review_reason`, not the booking's.
+For each row, confirm that the booking is still wanted. Park any that is not **before** enabling `run_once`, by setting `booking_transactions.manual_review_reason`; this also stops an intent already queued (`has_unsent_intent`). There is no supported command for parking or cancelling, and a hand-made park writes no audit annotation. `release_from_manual_review` undoes it, after which the booking is driven again.
 
 ## Finality: when an uncertain write is provably dead (hardening increment I1)
 An authoritative `NOT_FOUND` says "not found **now**". It does not say the original request can no longer execute: a request can still be in flight at the provider after the client timed out or the lease expired. Review probe E8 reproduced exactly that: a slow `CREATE_TRIP` was re-armed after an authoritative `NOT_FOUND`, then the original landed, giving two executions.
@@ -130,7 +138,7 @@ Persisted time (lease starts and expiries, schedules, lifecycle timestamps) come
 - If the operation is still valid but the booking has moved (another actor already declared uncertainty, say), the result is recorded on the operation and the booking is **not** moved: the transition rules only apply to the status the operation expects.
 
 ## Concurrency
-Booking row lock (`SELECT … FOR UPDATE`) for intent creation and result recording; compare-and-set `claim`; a partial unique index allowing one unresolved write per booking; `claim_for_action` lease for polling and reconciliation; `UNIQUE(transaction_id, provider_request_id)`. See [idempotency.md](idempotency.md) for creation.
+Booking row lock (`SELECT … FOR UPDATE`) for intent creation and result recording; compare-and-set `claim` under that same lock (lock order: booking, then operation); a partial unique index allowing one unresolved write per booking; `claim_for_action` lease for polling and reconciliation; `UNIQUE(transaction_id, provider_request_id)`. See [idempotency.md](idempotency.md) for creation.
 
 ## Audit trail of manual review
 Parking and releasing are recorded in the append-only `transaction_annotations` stream ([ADR-008](decisions/ADR-008-annotation-audit-trail.md)): `MANUAL_REVIEW_PARKED` (reason, source, operation) and `MANUAL_REVIEW_RELEASED` (previous reason, released operations), written in the same transaction as the decision. `BookingView.history` merges them with the lifecycle events in a deterministic causal order.

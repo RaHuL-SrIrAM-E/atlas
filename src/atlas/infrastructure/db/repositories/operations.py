@@ -200,7 +200,7 @@ class OperationRepository:
         return [_to_stored(r) for r in rows]
 
     def list_dispatchable(self, now: datetime, limit: int) -> list[StoredOperation]:
-        """Persisted intents that are due and not parked."""
+        """Persisted intents that are due, where neither the operation nor its booking is parked."""
         rows = self._session.scalars(
             select(Row)
             .join(Booking, Booking.transaction_id == Row.transaction_id)
@@ -208,6 +208,7 @@ class OperationRepository:
                 Row.status == _PENDING,
                 Row.dispatched_at.is_(None),
                 Row.manual_review_reason.is_(None),
+                Booking.manual_review_reason.is_(None),  # claim() would refuse it: don't fill the batch
                 or_(Row.next_attempt_at.is_(None), Row.next_attempt_at <= now),
                 *_recovery_ready(now),
             )
@@ -229,9 +230,21 @@ class OperationRepository:
     ) -> StoredOperation | None:
         """Phase 2. Exactly one caller wins per attempt; None if not claimable.
 
+        Nothing of a booking in manual review is claimable. The booking row is locked first and
+        stays locked until the caller's transaction ends, so a claim and a park are serialised:
+        whichever commits first is seen by the other. Lock order is booking, then operation.
+
         `request_expires_at` / `finality_at` describe THIS attempt (they overwrite the previous
         attempt's values; `finality_at` stays NULL unless the provider enforces request expiry).
         """
+        owner = select(Row.transaction_id).where(Row.operation_id == operation_id).scalar_subquery()
+        booking = self._session.execute(
+            select(Booking.manual_review_reason)
+            .where(Booking.transaction_id == owner)
+            .with_for_update()
+        ).one_or_none()
+        if booking is None or booking.manual_review_reason is not None:
+            return None
         result = self._session.execute(
             update(Row)
             .where(
