@@ -34,7 +34,7 @@ Special edges:
 | Definitive rejection | `REJECTED` / EXECUTED | `FAILED` (evidence: this operation) |
 | Transient, provably not executed (503 before processing, connection refused) | `TRANSIENT_FAILURE` / NOT_EXECUTED | retry same operation with backoff while attempts remain; then **park** (below) |
 | Timeout, lost response, ambiguous answer, adapter exception | `TIMEOUT` / `UNKNOWN` / MAYBE | `OUTCOME_UNKNOWN`, then reconciliation. **No retry, no `FAILED`.** |
-| Lookup: reports CONFIRMED (with reference) | `SUCCEEDED`, reported CONFIRMED | `CONFIRMED` |
+| Lookup: reports CONFIRMED (with reference) | `SUCCEEDED`, reported CONFIRMED | `CONFIRMED`; uncertain trip → **parked**, not adopted |
 | Lookup: reports PENDING | `SUCCEEDED`, reported PENDING | no change; poll again after `poll_interval` |
 | Lookup: reports FAILED | `SUCCEEDED`, reported FAILED | `FAILED` |
 | Lookup: NOT_FOUND, authoritative **and** the subject attempt has provably expired (finality) | `NOT_FOUND`, flag true | uncertain checkout → `FAILED`; uncertain trip creation → safe re-arm |
@@ -136,15 +136,27 @@ The deadline is **cooperative**: it is passed to the adapter (`ProviderRequest.d
 ### Time authority
 Persisted time (lease starts and expiries, schedules, lifecycle timestamps) comes from the database (`UnitOfWork.now()`, PostgreSQL `clock_timestamp()`), never from an application host's clock. A timestamp used for a lifecycle transition is read **after** the booking row lock is held, so it is never earlier than the booking's `updated_at`; strict domain timestamp validation is unchanged (no clamping). This includes `release_from_manual_review`, whose `clock` argument is accepted for compatibility but ignored.
 
-## Attributing a checkout status answer
-A lookup by trip reference proves something about the trip, not that checkout was accepted. A reported `PENDING`, `CONFIRMED` or `FAILED` about a checkout is acted on only when **all** of these hold:
-1. the provider declares `operation_scoped_status` for `INITIATE_CHECKOUT` (default: not declared);
-2. the query named the checkout by its client reference, or by a reference that checkout itself returned (the trip reference is never used; with neither, no lookup is sent);
-3. the response carries the checkout's `provider_request_id` as `subject_request_id`;
+## Attributing a status answer
+A lookup by trip reference proves something about the trip, not that checkout was accepted. A reported `PENDING`, `CONFIRMED` or `FAILED` about a trip or a checkout write is acted on only when **all** of these hold:
+1. the provider declares `operation_scoped_status` for that write type (default: not declared);
+2. the query named the write by its client reference, or by a reference that write itself returned (the trip reference is never used; with neither, no lookup is sent);
+3. the response carries the write's `provider_request_id` as `subject_request_id`;
 4. `PENDING` / `CONFIRMED` carry a non-empty provider reference;
-5. the reference, if any, equals the one already accepted for that checkout.
+5. the reference, if any, equals the one already accepted for that write.
 
-Otherwise the answer stays on the lookup operation (`response_summary.not_applied` says why), nothing is adopted and the booking does not move; the bounded lookup, declared replay and manual-review path continues. This also applies to ordinary polling in `AWAITING_CONFIRMATION`. An attributed `PENDING` or `CONFIRMED` about an uncertain checkout adopts that write as `SUCCEEDED`. Trip reconciliation and the `NOT_FOUND` finality rules are unchanged.
+Otherwise the answer stays on the lookup operation (`response_summary.not_applied` says why), nothing is adopted and the booking does not move; the bounded lookup, declared replay and manual-review path continues. This also applies to ordinary polling of a checkout in `AWAITING_CONFIRMATION`. An attributed `PENDING` or `CONFIRMED` about an uncertain checkout adopts that write as `SUCCEEDED`. The `NOT_FOUND` finality rules are unchanged, except that a `NOT_FOUND` about a trip that names a different request is inconclusive.
+
+An attributed `CONFIRMED` about an uncertain **trip** is never adopted: Atlas has not checked out, so the answer contradicts what it knows. The booking is parked for manual review at once, with no further lookup or replay. Releasing it lets lookups run again.
+
+Trips reconciled before this rule may have relied on an unattributable answer. To review them:
+
+```sql
+SELECT o.transaction_id, o.provider_reference FROM provider_operations o
+WHERE o.operation_type = 'CREATE_TRIP' AND o.status = 'SUCCEEDED'
+  AND o.response_summary ? 'resolved_by_operation_id';
+```
+
+Bookings failed by a trip lookup before this rule are those whose `FAILED` event cites a `QUERY_STATUS` operation about a `CREATE_TRIP`.
 
 Bookings confirmed before this rule may have relied on an unattributable answer. For a provider without client-reference lookup, review:
 

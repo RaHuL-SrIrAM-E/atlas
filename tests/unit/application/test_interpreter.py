@@ -211,10 +211,17 @@ AUTH = ProviderCapabilities(not_found_is_authoritative=True)
 AUTH_NF = ProviderResponse(St.NOT_FOUND, not_found_authoritative=True)
 
 
-@pytest.mark.parametrize("state", [RS.PENDING, RS.CONFIRMED])
+@pytest.mark.parametrize("state", [RS.PENDING])
 def test_found_trip_is_adopted_and_resumes_to_trip_created(state: RS) -> None:
     e = decide(ctx(*RECON, **TRIP), lookup(state)).effects
     assert (e.target, e.adopt_subject, e.evidence_from_subject) == (S.TRIP_CREATED, True, True)
+
+
+def test_a_trip_reported_confirmed_is_not_adopted_and_needs_manual_review() -> None:
+    d = decide(ctx(*RECON, **TRIP), lookup(RS.CONFIRMED))
+    e = d.effects
+    assert e.target is None and not e.adopt_subject and e.rearm_subject is None
+    assert e.booking_manual_review and d.not_applied
 
 
 def test_found_trip_without_reference_cannot_be_adopted() -> None:

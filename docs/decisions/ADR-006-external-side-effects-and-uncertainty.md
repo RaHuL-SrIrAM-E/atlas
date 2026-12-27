@@ -36,3 +36,10 @@
 **Decision:** a status answer about a checkout changes something only with the declared per-type capability `operation_scoped_status`, a query that named that checkout, a matching `subject_request_id`, a reference where acceptance is claimed, and no conflict with an accepted reference. See [failure-handling.md](../failure-handling.md).
 
 **Consequences:** adapters must declare the capability and echo the request id from the provider's answer, otherwise even normally accepted checkouts end in manual review instead of being confirmed by polling.
+
+## Amendment: operation-scoped status for trips
+**Trigger:** design review for I5. Trip reconciliation was exempt from the rule above, so an answer naming another request, from a provider declaring no scoping, could adopt or fail a trip.
+
+**Decision:** the same attribution rule applies to `CREATE_TRIP`. An attributed `CONFIRMED` for an uncertain trip is not adopted; the booking is parked for manual review. A trip `NOT_FOUND` naming a different request is inconclusive.
+
+**Consequences:** adapters must declare `operation_scoped_status` for `CREATE_TRIP` and echo the request id, otherwise uncertain trips are not adopted or failed by lookup.

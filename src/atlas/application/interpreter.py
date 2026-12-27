@@ -242,9 +242,8 @@ def _decide_lookup(ctx: DecisionContext, r: ProviderResponse) -> Decision:
     subject = ctx.subject_type
     eff = Effects()
 
-    # Every answer about a checkout (or an unknown subject) must prove it is about that write.
-    # Trip reconciliation is unchanged.
-    if subject is not OpType.CREATE_TRIP and kind in (_Kind.PENDING, _Kind.CONFIRMED, _Kind.FAILED):
+    # Every reported state must prove it is about the write being reconciled, trip or checkout.
+    if kind in (_Kind.PENDING, _Kind.CONFIRMED, _Kind.FAILED):
         refused = _attribution_failure(ctx, r)
         if refused:
             return Decision(
@@ -261,7 +260,18 @@ def _decide_lookup(ctx: DecisionContext, r: ProviderResponse) -> Decision:
         else:
             eff = inconclusive_effects(ctx)
     elif b is S.RECONCILIATION_REQUIRED and subject is OpType.CREATE_TRIP:
-        if kind in (_Kind.PENDING, _Kind.CONFIRMED) and ref:
+        # A NOT_FOUND normally names no request. One that names a DIFFERENT request is not about
+        # this trip and must not license a re-send.
+        misdirected = r.subject_request_id is not None and r.subject_request_id != ctx.subject_request_id
+        if kind is _Kind.CONFIRMED:
+            # Atlas has not checked out, so this contradicts what it knows: adopting it would
+            # send a checkout for something the provider says is already confirmed.
+            reason = "provider reports CONFIRMED for a trip that Atlas has not checked out"
+            return Decision(
+                status, None, ref, reported, auth, detail,
+                Effects(set_schedule=True, booking_manual_review=reason), not_applied=reason,
+            )
+        elif kind is _Kind.PENDING and ref:
             eff = Effects(
                 target=S.TRIP_CREATED,
                 evidence_from_subject=True,
@@ -272,8 +282,8 @@ def _decide_lookup(ctx: DecisionContext, r: ProviderResponse) -> Decision:
             )
         elif kind is _Kind.FAILED:
             eff = Effects(target=S.FAILED, reason="provider reports trip creation failed", set_schedule=True)
-        elif kind is _Kind.NOT_FOUND_AUTHORITATIVE and not (
-            ctx.subject_uncertain and ctx.subject_finality_reached
+        elif kind is _Kind.NOT_FOUND_AUTHORITATIVE and (
+            misdirected or not (ctx.subject_uncertain and ctx.subject_finality_reached)
         ):
             # Authoritative, but NOT proof that the original request can no longer execute:
             # stay uncertain (bounded lookups, declared-idempotent replay, then manual review).
