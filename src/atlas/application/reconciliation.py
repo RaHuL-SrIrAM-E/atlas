@@ -3,7 +3,11 @@
 No background loop, scheduler, CLI or API (Milestone 2, decision D5). One pass:
   1. expire orphaned in-flight attempts (expired lease => UNCERTAIN, never retried blindly);
   2. dispatch persisted intents that are due (crash after intent, or a scheduled retry);
-  3. for bookings that are due: enter reconciliation, then read-only status lookups.
+  3. for bookings that are due: enter reconciliation, then read-only status lookups;
+  4. drive CREATED / TRIP_CREATED bookings with no operation for their next step (crash
+     between steps, or nobody called advance()): persist that intent and dispatch it.
+The bookings for step 4 are chosen before step 2 runs, so one pass never sends both writes of a
+booking through steps 2 and 4.
 
 Every item is isolated (hardening I3):
 - an `Exception` in one item never stops the others; `BaseException` (SimulatedCrash, Ctrl-C)
@@ -27,6 +31,7 @@ from uuid import UUID
 from atlas.application.audit import record_manual_review_park
 from atlas.application.dispatcher import DispatchOutcome, OperationDispatcher, apply_transition
 from atlas.application.errors import InfrastructureUnavailableError, LostRaceError
+from atlas.application.intents import open_next_intent
 from atlas.application.lookups import LookupKind, open_lookup_intent
 from atlas.application.ports import (
     Checkpoint,
@@ -40,6 +45,10 @@ from atlas.domain.states import BookingStatus as S
 
 _DUE_STATUSES = [S.AWAITING_CONFIRMATION.value, S.OUTCOME_UNKNOWN.value, S.RECONCILIATION_REQUIRED.value]
 
+# How long a CREATED / TRIP_CREATED booking must have been untouched before run_once drives it,
+# so that a caller who is in the middle of advance() is left to finish.
+DEFAULT_MIN_IDLE = timedelta(seconds=60)
+
 DEFAULT_FAILURE_POLICY = ExponentialBackoff(
     max_attempts=5, base=timedelta(seconds=30), cap=timedelta(hours=1)
 )
@@ -49,6 +58,7 @@ class ItemKind(StrEnum):
     ORPHAN = "ORPHAN"  # an in-flight attempt whose lease expired
     INTENT = "INTENT"  # a persisted intent that is due
     BOOKING = "BOOKING"  # a booking due for reconciliation
+    WORKFLOW = "WORKFLOW"  # a CREATED / TRIP_CREATED booking waiting for its next write
 
 
 class ItemOutcome(StrEnum):
@@ -61,7 +71,7 @@ class ItemOutcome(StrEnum):
 @dataclass(frozen=True)
 class ItemResult:
     kind: ItemKind
-    subject_id: UUID  # operation id for ORPHAN/INTENT, booking id for BOOKING
+    subject_id: UUID  # operation id for ORPHAN/INTENT, else booking id
     booking_id: UUID | None
     outcome: ItemOutcome
     detail: str | None = None
@@ -81,6 +91,7 @@ class ReconciliationReport:
     bookings_examined: int = 0
     lookups_dispatched: int = 0
     resolved_without_lookup: int = 0
+    workflows_advanced: int = 0
     items: list[ItemResult] = field(default_factory=list)
     aborted: bool = False  # the pass stopped early because the database is unavailable
     abort_reason: str | None = None
@@ -131,11 +142,15 @@ class ReconciliationService:
         checkpoint: Checkpoint = no_checkpoint,
         failure_policy: ExponentialBackoff = DEFAULT_FAILURE_POLICY,
         max_consecutive_infrastructure_failures: int = 3,
+        min_idle: timedelta = DEFAULT_MIN_IDLE,
     ) -> None:
         if failure_policy.max_attempts < 1:
             raise ValueError("failure_policy.max_attempts must be >= 1")
         if max_consecutive_infrastructure_failures < 1:
             raise ValueError("max_consecutive_infrastructure_failures must be >= 1")
+        if min_idle < timedelta(0):
+            raise ValueError("min_idle must not be negative")
+        self._min_idle = min_idle
         self._uow = uow_factory
         self._provider = provider
         self._dispatcher = dispatcher
@@ -188,6 +203,7 @@ class ReconciliationService:
             with self._uow() as u:
                 now = u.now()
                 intents = [(o.operation.id, o.operation.booking_id) for o in u.operations.list_dispatchable(now, limit)]
+                workflows = u.bookings.list_workflow_ready(now, limit, min_idle=self._min_idle)
         except InfrastructureUnavailableError:
             return abort("database unavailable while listing due intents")
         for op_id, booking_id in intents:
@@ -203,6 +219,10 @@ class ReconciliationService:
             report.bookings_examined += 1
             if not process(ItemKind.BOOKING, booking_id, booking_id, lambda b=booking_id: self._reconcile(report, b)):
                 return report
+
+        for booking_id in workflows:
+            if not process(ItemKind.WORKFLOW, booking_id, booking_id, lambda b=booking_id: self._drive(report, b)):
+                return report
         return report
 
     # ------------------------------------------------------------------ items
@@ -217,6 +237,17 @@ class ReconciliationService:
         outcome = self._dispatcher.dispatch(op_id).outcome
         if outcome is DispatchOutcome.RECORDED:
             report.intents_dispatched += 1
+            return ItemOutcome.PROCESSED, None
+        return ItemOutcome.SKIPPED, outcome.value
+
+    def _drive(self, report: ReconciliationReport, booking_id: UUID) -> tuple[ItemOutcome, str | None]:
+        op_id = open_next_intent(self._uow, booking_id, min_idle=self._min_idle)
+        if op_id is None:
+            return ItemOutcome.SKIPPED, "no longer eligible"
+        self._checkpoint("after_intent")
+        outcome = self._dispatcher.dispatch(op_id).outcome
+        if outcome is DispatchOutcome.RECORDED:
+            report.workflows_advanced += 1
             return ItemOutcome.PROCESSED, None
         return ItemOutcome.SKIPPED, outcome.value
 
@@ -339,7 +370,7 @@ class ReconciliationService:
                 else None
             )
             u.bookings.set_recovery_backoff(booking_id, retry_at=retry_at, park_reason=reason)
-            operation_id = subject_id if kind is not ItemKind.BOOKING else None
+            operation_id = subject_id if kind in (ItemKind.ORPHAN, ItemKind.INTENT) else None
             u.annotations.append(
                 booking_id,
                 AnnotationKind.RECOVERY_ITEM_FAILED,

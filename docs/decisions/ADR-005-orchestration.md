@@ -13,7 +13,7 @@
 - All decision logic lives in a pure `interpreter` (no I/O) and is tested exhaustively, including a property test that `FAILED` is only ever decided on definitive evidence.
 - Any process may call `advance()`; correctness comes from row locks and compare-and-set, not from ownership. A partial unique index allows one unresolved write per booking.
 - The application depends on ports (`UnitOfWork`, `BookingProvider`, `Clock`, `RetryPolicy`), never on SQLAlchemy or a concrete provider.
-- Recovery is an explicit `ReconciliationService.run_once()`; there is no background loop, scheduler, CLI or API yet.
+- Recovery is an explicit `ReconciliationService.run_once()`, which also drives `CREATED` / `TRIP_CREATED` bookings nobody advanced (hardening I4); there is no background loop, scheduler, CLI or API yet.
 
 **Alternatives rejected:** one transaction around the call (holds locks and connections across the network, and still cannot make the call atomic); an outbox/message broker (out of scope, and the database already provides the queue); in-process locks (do not survive restarts or multiple processes).
 

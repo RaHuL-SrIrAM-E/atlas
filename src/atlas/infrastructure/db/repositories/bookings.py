@@ -1,14 +1,20 @@
 from uuid import UUID
 
-from datetime import datetime
+from datetime import datetime, timedelta
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import ColumnElement, and_, exists, func, or_, select, update
 from sqlalchemy.orm import Session
 
-from atlas.domain.models import BookingTransaction
+from atlas.application.provider import SideEffectCertainty
+from atlas.domain.models import (
+    BookingTransaction,
+    ProviderOperationStatus as OpStatus,
+    ProviderOperationType as OpType,
+)
+from atlas.domain.states import BookingStatus as S
 from atlas.infrastructure.db.canonical import validate_json
 from atlas.infrastructure.db.errors import BookingNotFoundError, ConcurrentModificationError
-from atlas.infrastructure.db.orm import BookingTransactionRow
+from atlas.infrastructure.db.orm import BookingTransactionRow, ProviderOperationRow
 from atlas.application.records import StoredBooking
 from atlas.infrastructure.db.repositories._errors import translate_integrity_errors
 
@@ -188,6 +194,57 @@ class BookingRepository:
                 ),
             )
             .order_by(BookingTransactionRow.updated_at)
+            .limit(limit)
+        )
+        return list(rows)
+
+    def list_workflow_ready(
+        self, now: datetime, limit: int, *, min_idle: timedelta
+    ) -> list[UUID]:
+        """CREATED / TRIP_CREATED bookings whose next write has no operation yet, oldest first.
+
+        Only bookings whose last lifecycle change is at least `min_idle` old. Excludes parked, backing-off and leased bookings, and any with an intent, an attempt in
+        flight or an unresolved (maybe executed) write. Due intents are `list_dispatchable`'s job.
+        """
+
+        def has_operation(*conditions: ColumnElement[bool]) -> ColumnElement[bool]:
+            return exists().where(
+                ProviderOperationRow.transaction_id == BookingTransactionRow.transaction_id,
+                *conditions,
+            )
+
+        def next_step(status: S, write: OpType) -> ColumnElement[bool]:
+            return and_(
+                BookingTransactionRow.status == status.value,
+                ~has_operation(ProviderOperationRow.operation_type == write.value),
+            )
+
+        rows = self._session.scalars(
+            select(BookingTransactionRow.transaction_id)
+            .where(
+                or_(
+                    next_step(S.CREATED, OpType.CREATE_TRIP),
+                    next_step(S.TRIP_CREATED, OpType.INITIATE_CHECKOUT),
+                ),
+                ~has_operation(ProviderOperationRow.status == OpStatus.PENDING.value),
+                ~has_operation(
+                    ProviderOperationRow.operation_type != OpType.QUERY_STATUS.value,
+                    ProviderOperationRow.side_effect_certainty
+                    == SideEffectCertainty.MAYBE_EXECUTED.value,
+                    ProviderOperationRow.status != OpStatus.SUCCEEDED.value,
+                ),
+                BookingTransactionRow.updated_at <= now - min_idle,
+                BookingTransactionRow.manual_review_reason.is_(None),
+                or_(
+                    BookingTransactionRow.next_action_at.is_(None),
+                    BookingTransactionRow.next_action_at <= now,
+                ),
+                or_(
+                    BookingTransactionRow.recovery_retry_at.is_(None),
+                    BookingTransactionRow.recovery_retry_at <= now,
+                ),
+            )
+            .order_by(BookingTransactionRow.updated_at, BookingTransactionRow.transaction_id)
             .limit(limit)
         )
         return list(rows)

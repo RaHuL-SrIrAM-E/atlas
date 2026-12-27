@@ -8,8 +8,9 @@ from dataclasses import dataclass, field
 from typing import Any
 from uuid import UUID
 
-from atlas.application.dispatcher import DispatchOutcome, OperationDispatcher, apply_transition
+from atlas.application.dispatcher import DispatchOutcome, OperationDispatcher
 from atlas.application.history import HistoryEntry, merge_history
+from atlas.application.intents import open_checkout_intent, open_trip_intent
 from atlas.application.lookups import LookupKind, open_lookup_intent
 from atlas.application.ports import (
     Checkpoint,
@@ -18,12 +19,7 @@ from atlas.application.ports import (
 )
 from atlas.application.provider import BookingProvider
 from atlas.application.records import CreateOutcome, StoredBooking, StoredEvent, StoredOperation
-from atlas.domain.models import (
-    BookingAnnotation,
-    ProviderOperation,
-    ProviderOperationStatus as OpStatus,
-    ProviderOperationType as OpType,
-)
+from atlas.domain.models import BookingAnnotation, ProviderOperationType as OpType
 from atlas.domain.states import BookingStatus as S
 
 
@@ -136,53 +132,10 @@ class BookingOrchestrator:
     # ---- phase 1: persist intent (before any side effect) ------------------------
 
     def _open_trip_intent(self, booking_id: UUID) -> UUID | None:
-        with self._uow() as u:
-            sb = u.bookings.get_for_update(booking_id)  # serialises concurrent advancers
-            assert sb is not None
-            now = u.now()  # after the lock: never earlier than the booking's updated_at
-            if sb.booking.status is not S.CREATED or u.operations.count_of_type(
-                booking_id, OpType.CREATE_TRIP.value
-            ):
-                return None
-            op = ProviderOperation(
-                booking_id=booking_id,
-                type=OpType.CREATE_TRIP,
-                status=OpStatus.PENDING,
-                idempotency_key=f"{booking_id}:CREATE_TRIP:1",
-                created_at=now,
-            )
-            u.operations.add(op)
-            return op.id
+        return open_trip_intent(self._uow, booking_id)
 
     def _open_checkout_intent(self, booking_id: UUID) -> UUID | None:
-        """The state change to CHECKOUT_INITIATED and the intent row commit together."""
-        with self._uow() as u:
-            sb = u.bookings.get_for_update(booking_id)
-            assert sb is not None
-            now = u.now()  # after the lock
-            if sb.booking.status is not S.TRIP_CREATED or u.operations.count_of_type(
-                booking_id, OpType.INITIATE_CHECKOUT.value
-            ):
-                return None
-            op = ProviderOperation(
-                booking_id=booking_id,
-                type=OpType.INITIATE_CHECKOUT,
-                status=OpStatus.PENDING,
-                idempotency_key=f"{booking_id}:INITIATE_CHECKOUT:1",
-                created_at=now,
-            )
-            u.operations.add(op)
-            apply_transition(
-                u,
-                sb,
-                S.CHECKOUT_INITIATED,
-                now=now,
-                evidence=None,
-                reason="checkout intent recorded",
-                metadata={"operation_id": str(op.id), "operation_type": op.type.value},
-                provider_reference=None,
-            )
-            return op.id
+        return open_checkout_intent(self._uow, booking_id)
 
     def _poll(self, booking_id: UUID) -> bool:
         intent = open_lookup_intent(

@@ -91,6 +91,7 @@ class Harness:
         lease_margin: timedelta = timedelta(seconds=5),
         failure_policy: ExponentialBackoff | None = None,
         max_infra_streak: int = 3,
+        min_idle: timedelta | None = None,  # None: the production default
     ) -> "Harness":
         provider = provider or ScriptedMockProvider()
         clock = clock or FakeClock()
@@ -123,6 +124,7 @@ class Harness:
                 checkpoint=crash,
                 **({"failure_policy": failure_policy} if failure_policy else {}),
                 max_consecutive_infrastructure_failures=max_infra_streak,
+                **({} if min_idle is None else {"min_idle": min_idle}),
             ),
         )
 

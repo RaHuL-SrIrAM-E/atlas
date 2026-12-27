@@ -58,6 +58,16 @@ Lookups that stay inconclusive for `max_attempts` consecutive tries also set the
 1. **Expire orphans**: in-flight attempts whose lease expired are recorded `UNKNOWN` / `MAYBE_EXECUTED` and the booking moves to `OUTCOME_UNKNOWN` (or, for a lookup, `LOOKUP_FAILED`).
 2. **Dispatch due intents**: committed intents never sent (crash after the intent), or retries whose backoff elapsed.
 3. **Reconcile due bookings**: `OUTCOME_UNKNOWN → RECONCILIATION_REQUIRED`, then one read-only `QUERY_STATUS` per due booking (claimed by a lease so concurrent runs do not duplicate it).
+4. **Drive unfinished workflows**: a `CREATED` booking with no `CREATE_TRIP`, or a `TRIP_CREATED` booking with no `INITIATE_CHECKOUT`, gets that intent persisted and dispatched, so no `advance()` call is needed. See below.
+
+Each step is bounded by `run_once(limit=...)` (default 50 items per step, at least 1).
+
+### Driving `CREATED` / `TRIP_CREATED` (hardening increment I4)
+- **Idle only:** `updated_at <= now - min_idle`, with `now` from PostgreSQL. `min_idle` is a `ReconciliationService` constructor argument (default 60 s, not negative) and is checked both in the listing and under the lock. It gives a caller in the middle of `advance()` time to finish; it is not what prevents duplicate sends (the lock and claim do). `updated_at` is the last lifecycle change, so each step waits `min_idle` after the previous one.
+- **Excluded:** parked bookings, bookings backing off (`recovery_retry_at`) or leased (`next_action_at` in the future), and any with an intent, an attempt in flight or an unresolved write. Terminal and uncertain statuses are never candidates.
+- **Re-checked under the booking row lock** (`application/intents.py`): the listing is only a hint. The intent is created under the same lock and checks as in `advance()`, and dispatch still needs the compare-and-set claim, so concurrent passes (or `advance()`) send each write once.
+- **One write per booking per step 2/4:** candidates are chosen before step 2 runs, so a trip created in step 2 gets its checkout on the next pass. A full happy path from `CREATED` takes at least three passes (trip; at least `min_idle` later, checkout; confirmation poll).
+- **Order:** least recently updated first. A failing item is isolated and backs off like any other (ADR-009).
 
 ### The key scenario: the provider executed the operation, Atlas crashed before persisting the response
 After restart the operation is `PENDING` with `dispatched_at` set and an expired lease. Atlas cannot know whether the provider executed it, so:
@@ -76,6 +86,24 @@ The reconciliation ladder for an uncertain write:
 3. Otherwise **manual review**. Nothing is guessed.
 
 Within the lease, a live process that returns late is accepted; after expiry its result is treated as **late**.
+
+## Preflight: before the first `run_once` on an existing database
+`run_once` sends real provider writes for old unfinished bookings, which may be requests their callers abandoned. `min_idle` does not protect against this. Before enabling it, apply migrations and inspect:
+
+```sql
+SELECT b.transaction_id, b.provider, b.status, b.created_at, b.updated_at,
+       EXISTS (SELECT 1 FROM provider_operations o
+               WHERE o.transaction_id = b.transaction_id
+                 AND o.status = 'PENDING' AND o.dispatched_at IS NULL) AS has_unsent_intent
+FROM booking_transactions b
+WHERE b.status IN ('CREATED', 'TRIP_CREATED', 'CHECKOUT_INITIATED')
+  AND b.manual_review_reason IS NULL
+ORDER BY b.updated_at;
+```
+
+For each row, confirm that the booking is still wanted. If any is not, **do not enable `run_once` yet**: there is no supported command to cancel or park it.
+
+Setting `booking_transactions.manual_review_reason` by hand keeps a booking with `has_unsent_intent = false` out of step 4, but it writes no audit annotation, and it does **not** stop an already persisted intent: step 2 checks the operation's own `manual_review_reason`, not the booking's.
 
 ## Finality: when an uncertain write is provably dead (hardening increment I1)
 An authoritative `NOT_FOUND` says "not found **now**". It does not say the original request can no longer execute: a request can still be in flight at the provider after the client timed out or the lease expired. Review probe E8 reproduced exactly that: a slow `CREATE_TRIP` was re-armed after an authoritative `NOT_FOUND`, then the original landed, giving two executions.
@@ -116,9 +144,12 @@ See [ADR-009](decisions/ADR-009-recovery-isolation.md). One item's failure never
 
 ## Known limitations
 - **Persistent infrastructure-class errors tied to one item** (for example a statement that always hits `statement_timeout` because of one row) are never counted against that booking, by design, so recovery cannot tell it from a flaky database. The circuit breaker limits each pass to a few attempts, but that item is retried every pass until an operator looks. Watch `report.infrastructure_failures` and `report.aborted`.
-- **`run_once` is not a scheduler:** nothing calls it periodically yet (I4 covers driving CREATED/TRIP_CREATED bookings).
+- **`run_once` is not a scheduler:** nothing calls it periodically yet.
+- Step 4 cannot tell an abandoned booking from one a caller still intends to advance: anything idle for `min_idle` is sent, including a backlog of old `CREATED` bookings. Run the preflight below first.
+- Driving does not filter by `provider`; every process is assumed to be wired to the same single provider.
+- Concurrent passes list the same head of the queue (no `SKIP LOCKED`): safe, but the losers spend batch slots on skipped items.
 - A clean pass that cannot reset the streak (database trouble right after the work) leaves the item `PROCESSED` with a note; the streak then self-heals on the next clean pass.
-- **Hardening in progress** (see the approved plan): `run_once()` does not yet drive bookings stuck in `CREATED` / `TRIP_CREATED` (I4); one failing item can still abort a pass (I3); contradictory provider answers, operator resolutions of a parked uncertain write, separate trip/checkout references, single in-flight lookup, claim-time booking-state validation and a polling deadline are not implemented yet (I2, I5-I8).
+- **Hardening in progress** (see the approved plan): contradictory provider answers, operator resolutions of a parked uncertain write, separate trip/checkout references, single in-flight lookup, claim-time booking-state validation and a polling deadline are not implemented yet (I2, I5-I8).
 - A provider that declares no request expiry and no idempotency ends every uncertain write in manual review. That is intended.
 - Polling an `AWAITING_CONFIRMATION` booking has no overall deadline: a provider that reports `PENDING` forever is polled forever (no manual-review timeout yet).
 - Lease and poll durations are constructor parameters, not configuration.
