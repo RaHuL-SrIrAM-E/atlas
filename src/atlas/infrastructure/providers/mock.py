@@ -56,7 +56,12 @@ class _Record:
 
 @dataclass
 class ScriptedMockProvider:
-    capabilities: ProviderCapabilities = field(default_factory=ProviderCapabilities)
+    # The mock's lookups are strict (see _find), so by default it declares what that guarantees.
+    capabilities: ProviderCapabilities = field(
+        default_factory=lambda: ProviderCapabilities(
+            operation_scoped_status=frozenset({OpType.CREATE_TRIP, OpType.INITIATE_CHECKOUT})
+        )
+    )
     confirm_after_polls: int = 0  # status lookups answering PENDING before CONFIRMED
     name: str = "mock"
     # Deterministic delayed execution. `before_execute` runs when a write request *arrives at
@@ -198,12 +203,22 @@ class ScriptedMockProvider:
             )
         rec = self._find(request)
         ref = rec.reference if rec else "BKG-SCRIPTED"
+        # A scripted answer with no ledger record stands for a provider describing the named write.
+        about = rec.request_id if rec else request.subject_request_id
         if behaviour is Lookup.CONFIRMED:
-            return ProviderResponse(OpStatus.SUCCEEDED, provider_reference=ref, reported_state=ReportedState.CONFIRMED)
+            return ProviderResponse(
+                OpStatus.SUCCEEDED, provider_reference=ref, reported_state=ReportedState.CONFIRMED,
+                subject_request_id=about,
+            )
         if behaviour is Lookup.PENDING:
-            return ProviderResponse(OpStatus.SUCCEEDED, provider_reference=ref, reported_state=ReportedState.PENDING)
+            return ProviderResponse(
+                OpStatus.SUCCEEDED, provider_reference=ref, reported_state=ReportedState.PENDING,
+                subject_request_id=about,
+            )
         if behaviour is Lookup.FAILED:
-            return ProviderResponse(OpStatus.SUCCEEDED, reported_state=ReportedState.FAILED)
+            return ProviderResponse(
+                OpStatus.SUCCEEDED, reported_state=ReportedState.FAILED, subject_request_id=about
+            )
         # TRUTH
         if rec is None:
             return ProviderResponse(
@@ -216,7 +231,11 @@ class ScriptedMockProvider:
                 if rec.polls_seen > self.confirm_after_polls
                 else ReportedState.PENDING
             )
-            return ProviderResponse(OpStatus.SUCCEEDED, provider_reference=rec.reference, reported_state=state)
+            return ProviderResponse(
+                OpStatus.SUCCEEDED, provider_reference=rec.reference, reported_state=state,
+                subject_request_id=about,
+            )
         return ProviderResponse(
-            OpStatus.SUCCEEDED, provider_reference=rec.reference, reported_state=ReportedState.PENDING
+            OpStatus.SUCCEEDED, provider_reference=rec.reference, reported_state=ReportedState.PENDING,
+            subject_request_id=about,
         )

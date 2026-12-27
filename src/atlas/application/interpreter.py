@@ -59,6 +59,7 @@ class Decision:
     not_found_authoritative: bool
     detail: str | None
     effects: Effects = field(default_factory=Effects)
+    not_applied: str | None = None  # why a lookup's answer was recorded but not acted on
 
 
 @dataclass(frozen=True)
@@ -79,6 +80,10 @@ class DecisionContext:
     # lookup was dispatched at/after the attempt's finality_at. Without it, NOT_FOUND only says
     # "not found yet" and never licenses a resend or a FAILED verdict. Default: fail closed.
     subject_finality_reached: bool = False
+    subject_request_id: str | None = None
+    subject_reference: str | None = None  # a reference the subject write itself returned
+    # The query named the subject write (by its client reference or by its own reference).
+    subject_named: bool = False
 
 
 def is_uncertain(op: "StoredOperation") -> bool:
@@ -215,12 +220,36 @@ def inconclusive_effects(ctx: DecisionContext, *, force_exhausted: bool = False)
     )
 
 
+def _attribution_failure(ctx: DecisionContext, r: ProviderResponse) -> str | None:
+    """Why a reported state cannot be attributed to the subject write; None if it can."""
+    if ctx.subject_type not in ctx.capabilities.operation_scoped_status:
+        return "provider does not guarantee operation-scoped status"
+    if not ctx.subject_named:
+        return "the query did not name the write"
+    if ctx.subject_request_id is None or r.subject_request_id != ctx.subject_request_id:
+        return "the answer does not carry the write's request id"
+    if r.reported_state in (ReportedState.PENDING, ReportedState.CONFIRMED) and not r.provider_reference:
+        return "the answer has no provider reference"
+    if r.provider_reference and ctx.subject_reference and r.provider_reference != ctx.subject_reference:
+        return "the answer's reference conflicts with the accepted one"
+    return None
+
+
 def _decide_lookup(ctx: DecisionContext, r: ProviderResponse) -> Decision:
     kind, status, reported, auth, detail = _classify_lookup(ctx, r)
     ref = r.provider_reference if status is OpStatus.SUCCEEDED else None
     b = ctx.booking_status
     subject = ctx.subject_type
     eff = Effects()
+
+    # Every answer about a checkout (or an unknown subject) must prove it is about that write.
+    # Trip reconciliation is unchanged.
+    if subject is not OpType.CREATE_TRIP and kind in (_Kind.PENDING, _Kind.CONFIRMED, _Kind.FAILED):
+        refused = _attribution_failure(ctx, r)
+        if refused:
+            return Decision(
+                status, None, ref, reported, auth, detail, inconclusive_effects(ctx), not_applied=refused
+            )
 
     if b is S.AWAITING_CONFIRMATION:
         if kind is _Kind.CONFIRMED:
@@ -262,10 +291,17 @@ def _decide_lookup(ctx: DecisionContext, r: ProviderResponse) -> Decision:
         else:
             eff = inconclusive_effects(ctx)
     elif b is S.RECONCILIATION_REQUIRED:  # checkout (or unknown) subject
+        adopt = subject is OpType.INITIATE_CHECKOUT and ctx.subject_uncertain
         if kind is _Kind.CONFIRMED:
-            eff = Effects(target=S.CONFIRMED, reason="reconciliation: provider confirmed", set_schedule=True, reconcile_attempts=0)
+            eff = Effects(
+                target=S.CONFIRMED, adopt_subject=adopt, reason="reconciliation: provider confirmed",
+                set_schedule=True, reconcile_attempts=0,
+            )
         elif kind is _Kind.PENDING:
-            eff = Effects(set_schedule=True, next_action_delay=ctx.poll_interval, reconcile_attempts=0)
+            eff = Effects(
+                adopt_subject=adopt, set_schedule=True, next_action_delay=ctx.poll_interval,
+                reconcile_attempts=0,
+            )
         elif kind is _Kind.FAILED:
             eff = Effects(target=S.FAILED, reason="provider reports the booking failed", set_schedule=True)
         elif kind is _Kind.NOT_FOUND_AUTHORITATIVE and (

@@ -89,7 +89,13 @@ def open_lookup_intent(
         else:
             return LookupIntent(LookupKind.SKIPPED)
 
-        can_lookup = capabilities.lookup_by_client_reference or sb.provider_reference is not None
+        # A checkout can be named only by client reference or its own reference, never the trip's.
+        own_reference = (
+            subject.operation.provider_reference
+            if subject is not None and subject.operation.type is OpType.INITIATE_CHECKOUT
+            else sb.provider_reference
+        )
+        can_lookup = capabilities.lookup_by_client_reference or own_reference is not None
         if not can_lookup:
             ctx = DecisionContext(
                 op_type=OpType.QUERY_STATUS,

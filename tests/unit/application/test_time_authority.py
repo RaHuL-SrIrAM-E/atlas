@@ -45,6 +45,7 @@ def test_dispatcher_orchestrator_and_reconciliation_take_no_clock() -> None:
 def test_capabilities_default_to_no_guarantees() -> None:
     c = ProviderCapabilities()
     assert not c.enforces_request_expiry and c.max_request_duration is None
+    assert not c.consistent_lookups and c.operation_scoped_status == frozenset()
     assert not c.not_found_is_authoritative and not c.idempotent_writes
 
 

@@ -125,7 +125,7 @@ def test_e8_with_provider_enforced_expiry_the_late_request_is_refused_and_resend
 
 
 # ====================================================================================================
-# finality: all four conditions, one by one
+# finality: every condition, one by one
 # ====================================================================================================
 
 
@@ -180,6 +180,46 @@ def test_finality_requires_a_provider_that_enforces_expiry(
         h.reconciliation.run_once()
     view = h.orchestrator.get_status(bid)
     assert trip(view).finality_at is None  # no guarantee was ever recorded
+    assert len(h.provider.calls_of(Op.CREATE_TRIP)) == 1
+    assert view.booking.booking.status is S.RECONCILIATION_REQUIRED and view.booking.manual_review_reason
+
+
+@pytest.mark.parametrize("write", [Op.CREATE_TRIP, Op.INITIATE_CHECKOUT])
+def test_finality_requires_consistent_lookups(
+    session_factory: sessionmaker[Session], write: Op
+) -> None:
+    """The write EXECUTED, its response was lost, and the lookup lags behind the provider's own
+    commit: it answers an authoritative NOT_FOUND. Request expiry says nothing new can execute,
+    not that the earlier execution is visible, so this must neither resend nor fail."""
+    provider = ScriptedMockProvider(
+        caps(authoritative=True, finality=FINALITY, consistent=False)
+    )
+    provider.script_writes(write, Write.SUCCESS_LOST_RESPONSE)
+    provider.script_lookups(*[Lookup.NOT_FOUND] * 6)
+    h = Harness.build(session_factory, provider=provider)
+    bid = h.new_booking()
+    h.orchestrator.advance(bid)
+    for _ in range(6):
+        h.clock.advance(minutes=10)  # every lookup is well past finality_at
+        h.reconciliation.run_once()
+
+    view = h.orchestrator.get_status(bid)
+    operation = next(o for o in view.operations if o.operation.type is write)
+    assert operation.finality_at is not None  # the expiry guarantee itself was recorded
+    assert all(o.operation.not_found_is_authoritative for o in lookups(view))
+    assert not operation.is_intent and operation.side_effect_certainty is C.MAYBE_EXECUTED
+    assert len(provider.calls_of(write)) == 1 and provider.total_executions(write) == 1
+    assert view.booking.booking.status is S.RECONCILIATION_REQUIRED
+    assert view.booking.manual_review_reason
+    assert_invariants(view)
+
+
+def test_consistent_lookups_alone_is_not_finality(session_factory: sessionmaker[Session]) -> None:
+    h, bid = uncertain_trip(session_factory, caps(authoritative=True, consistent=True))
+    for _ in range(6):
+        h.clock.advance(minutes=10)
+        h.reconciliation.run_once()
+    view = h.orchestrator.get_status(bid)
     assert len(h.provider.calls_of(Op.CREATE_TRIP)) == 1
     assert view.booking.booking.status is S.RECONCILIATION_REQUIRED and view.booking.manual_review_reason
 

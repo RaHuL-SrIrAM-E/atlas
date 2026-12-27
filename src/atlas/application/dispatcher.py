@@ -201,13 +201,24 @@ class OperationDispatcher:
             operation_type=o.type,
             provider_request_id=o.idempotency_key,
             booking_id=o.booking_id,
-            provider_reference=None if o.type is OpType.CREATE_TRIP else booking.provider_reference,
+            provider_reference=self._query_reference(o.type, booking, subject),
             subject_request_id=subject.operation.idempotency_key if subject else None,
             subject_operation_type=subject.operation.type if subject else None,
             payload=booking.request_payload if o.type is not OpType.QUERY_STATUS else {},
             deadline=deadline,
             expires_at=op.request_expires_at,
         )
+
+    @staticmethod
+    def _query_reference(
+        op_type: OpType, booking: StoredBooking, subject: StoredOperation | None
+    ) -> str | None:
+        if op_type is OpType.CREATE_TRIP:
+            return None
+        if subject is not None and subject.operation.type is OpType.INITIATE_CHECKOUT:
+            # only the checkout's own reference names it; the booking's may still be the trip's
+            return subject.operation.provider_reference
+        return booking.provider_reference
 
     def _context(
         self, u: UnitOfWork, op: StoredOperation, booking: StoredBooking
@@ -231,17 +242,28 @@ class OperationDispatcher:
             subject_attempts_in_round=subject.attempts_in_round if subject else 0,
             subject_uncertain=bool(subject and is_uncertain(subject)),
             subject_finality_reached=self._finality_reached(op, subject),
+            subject_request_id=subject.operation.idempotency_key if subject else None,
+            subject_reference=subject.operation.provider_reference if subject else None,
+            subject_named=bool(
+                subject
+                and (
+                    self._provider.capabilities.lookup_by_client_reference
+                    or subject.operation.provider_reference
+                )
+            ),
         )
 
     def _finality_reached(self, lookup: StoredOperation, subject: StoredOperation | None) -> bool:
-        """True only if the subject attempt provably can no longer execute.
+        """True only if this lookup's answer can prove whether the subject attempt ever executed.
 
-        Requires (1) a provider that declares request expiry, (2) a finality instant recorded
-        for the subject's latest attempt, and (3) that THIS lookup was dispatched at/after that
-        instant, so its answer was produced after the subject could last have executed.
+        Requires (1) a provider that declares request expiry, (2) that declares consistent
+        lookups, so an execution committed before the lookup arrived is visible to it, (3) a
+        finality instant recorded for the subject's latest attempt, and (4) that THIS lookup was
+        dispatched at/after that instant, when the subject could no longer newly execute.
         """
         return bool(
             self._provider.capabilities.enforces_request_expiry
+            and self._provider.capabilities.consistent_lookups
             and subject is not None
             and subject.finality_at is not None
             and lookup.dispatched_at is not None
@@ -271,7 +293,11 @@ class OperationDispatcher:
                 reported_state=decision.reported_state.value if decision.reported_state else None,
                 not_found_is_authoritative=decision.not_found_authoritative,
                 detail=decision.detail,
-                summary={"outcome": decision.status.value, **({"orphaned": True} if orphan else {})},
+                summary={
+                    "outcome": decision.status.value,
+                    **({"orphaned": True} if orphan else {}),
+                    **({"not_applied": decision.not_applied} if decision.not_applied else {}),
+                },
                 manual_review_reason=eff.park_reason,
                 rearm_at=now + eff.rearm_self_delay if eff.rearm_self_delay is not None else None,
                 lease_must_be_expired=orphan,
@@ -310,7 +336,7 @@ class OperationDispatcher:
             )
             if not adopted:  # the subject was resolved by someone else meanwhile: do not force it
                 e = Effects(set_schedule=True)
-            else:
+            elif e.evidence_from_subject:
                 evidence_id = op.subject_operation_id
         if e.rearm_subject is not None and op.subject_operation_id is not None:
             u.operations.rearm(

@@ -33,6 +33,17 @@ class ProviderCapabilities:
     # A NOT_FOUND status answer is a guarantee that nothing exists *at the time of the answer*.
     # On its own it never proves that an earlier, uncertain write can no longer execute.
     not_found_is_authoritative: bool = False
+    # A status lookup reflects every write execution the provider committed before it received
+    # that lookup, WHETHER OR NOT Atlas ever received the write's response (no replica lag, no
+    # delayed indexing). Required, with request expiry, before an authoritative NOT_FOUND can
+    # prove that an uncertain write never executed.
+    consistent_lookups: bool = False
+    # Operation types for which a status answer about a named write (named by its client
+    # reference, or by a reference that write itself returned) describes THAT write and nothing
+    # else: PENDING/CONFIRMED only if the provider accepted it, FAILED only if it failed, never
+    # derived from a parent (e.g. a checkout's state from its trip). The response must also carry
+    # the write's `subject_request_id`. Without this, a checkout status answer changes nothing.
+    operation_scoped_status: frozenset[ProviderOperationType] = frozenset()
     # ADVISORY: the provider's documented upper bound for processing one request it has received.
     # Used to size the client deadline and to validate the lease. It is NEVER proof of anything:
     # a request can still execute after any client-side timeout.
@@ -40,7 +51,8 @@ class ProviderCapabilities:
     # PROOF OF FINALITY: Atlas sends ProviderRequest.expires_at; the provider guarantees it will
     # not begin or commit execution of a request after `expires_at + request_expiry_tolerance`
     # (the tolerance covers provider clock error and in-flight processing). This is the only
-    # capability that lets Atlas conclude that an uncertain write can no longer execute.
+    # capability that lets Atlas conclude that an uncertain write can no longer execute. It does
+    # not by itself say that an earlier execution is visible to lookups (`consistent_lookups`).
     enforces_request_expiry: bool = False
     request_expiry_tolerance: timedelta = timedelta(0)
 
@@ -80,6 +92,9 @@ class ProviderResponse:
     reported_state: ReportedState | None = None
     not_found_authoritative: bool = False  # honoured only if capabilities also declare it
     detail: str | None = None
+    # For QUERY_STATUS: the client reference of the write this answer describes, as stated by the
+    # provider. Adapters MUST take it from the provider's answer, never copy it from the request.
+    subject_request_id: str | None = None
 
 
 class BookingProvider(Protocol):

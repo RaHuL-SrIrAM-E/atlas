@@ -22,3 +22,17 @@
 **Decision:** a client-side timeout, a lease expiry or an authoritative `NOT_FOUND` is never proof that a remote request stopped. Uncertain writes may be re-sent only (a) when the provider declares the operation idempotent and the replay rules hold, or (b) under a **provider guarantee of finality**: `enforces_request_expiry` with `request_expiry_tolerance`, Atlas-supplied `expires_at`, a durably recorded per-attempt `finality_at`, and a lookup issued at/after it. `max_request_duration` is advisory only. Deadlines are cooperative (passed to the adapter); Atlas does not cancel threads.
 
 **Consequences:** providers without expiry or idempotency guarantees end in manual review. Crash-after-claim becomes automatically recoverable for providers that enforce expiry. Four existing tests (and three interpreter unit tests) had their *setup* extended (provider declares expiry; clock passes finality); their assertions are unchanged, and inverse tests prove the old behaviour is now refused.
+
+## Amendment (I1 safety correction): lookup consistency
+**Trigger:** design review for I5. Request expiry stops a request executing after `finality_at`, but says nothing about whether an execution committed *before* it is visible to a later lookup. A lagging lookup could answer an authoritative `NOT_FOUND` for an executed write, and Atlas would resend it or fail the booking.
+
+**Decision:** finality additionally requires the declared capability `consistent_lookups` (default off): a status lookup reflects every write execution the provider committed before receiving it, whether or not Atlas received the write's response. It narrows condition (b) above; nothing else in I1 changes, and declared-idempotent replay is unaffected.
+
+**Consequences:** a provider that does not declare it gets no automatic `PROVEN_NOT_EXECUTED` re-arm and no `FAILED` from absence, including for operations already uncertain at upgrade time; those follow lookups, replay if declared, then manual review. Attempts already re-armed before the upgrade are not revisited.
+
+## Amendment: operation-scoped status for checkout
+**Trigger:** design review for I5. Without client-reference lookup, an uncertain checkout was queried by the trip reference, and a `CONFIRMED` answer confirmed the booking although no checkout had executed.
+
+**Decision:** a status answer about a checkout changes something only with the declared per-type capability `operation_scoped_status`, a query that named that checkout, a matching `subject_request_id`, a reference where acceptance is claimed, and no conflict with an accepted reference. See [failure-handling.md](../failure-handling.md).
+
+**Consequences:** adapters must declare the capability and echo the request id from the provider's answer, otherwise even normally accepted checkouts end in manual review instead of being confirmed by polling.

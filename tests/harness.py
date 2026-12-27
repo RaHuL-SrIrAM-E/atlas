@@ -144,13 +144,22 @@ def caps(
     lookup: bool = True,
     authoritative: bool = False,
     finality: timedelta | None = None,
+    consistent: bool | None = None,
+    scoped: bool = True,
     max_duration: timedelta | None = None,
 ) -> ProviderCapabilities:
-    """`finality` = the provider enforces request expiry, with this tolerance."""
+    """`finality` = the provider enforces request expiry, with this tolerance.
+
+    `consistent` = lookups reflect every committed write; by default declared together with
+    `finality`, pass False to withhold just that guarantee."""
     return ProviderCapabilities(
         idempotent_writes=idempotent,
         lookup_by_client_reference=lookup,
         not_found_is_authoritative=authoritative,
+        consistent_lookups=finality is not None if consistent is None else consistent,
+        operation_scoped_status=(
+            frozenset({OpType.CREATE_TRIP, OpType.INITIATE_CHECKOUT}) if scoped else frozenset()
+        ),
         max_request_duration=max_duration,
         enforces_request_expiry=finality is not None,
         request_expiry_tolerance=finality or timedelta(0),

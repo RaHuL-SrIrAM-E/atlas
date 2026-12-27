@@ -2,6 +2,8 @@
 
 from datetime import timedelta
 
+from dataclasses import replace
+
 import pytest
 
 from atlas.application.interpreter import (
@@ -28,11 +30,18 @@ T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
 
 
 def ctx(op: Op, booking: S, *, attempts: int = 1, caps: ProviderCapabilities | None = None, **kw) -> DecisionContext:  # type: ignore[no-untyped-def]
+    if booking is S.AWAITING_CONFIRMATION:
+        kw.setdefault("subject_type", Op.INITIATE_CHECKOUT)
+    kw.setdefault("subject_request_id", "W")
+    kw.setdefault("subject_named", True)
     return DecisionContext(
         op_type=op,
         booking_status=booking,
         attempts_in_round=attempts,
-        capabilities=caps or ProviderCapabilities(),
+        capabilities=replace(
+            caps or ProviderCapabilities(),
+            operation_scoped_status=frozenset({Op.CREATE_TRIP, Op.INITIATE_CHECKOUT}),
+        ),
         write_policy=ExponentialBackoff(3, timedelta(seconds=1), timedelta(seconds=8)),
         lookup_policy=ExponentialBackoff(3, timedelta(seconds=5), timedelta(seconds=60)),
         poll_interval=timedelta(seconds=30),
@@ -45,7 +54,9 @@ def ok(ref: str | None = "R1") -> ProviderResponse:
 
 
 def lookup(state: RS | None, ref: str | None = "R1") -> ProviderResponse:
-    return ProviderResponse(St.SUCCEEDED, C.EXECUTED, provider_reference=ref, reported_state=state)
+    return ProviderResponse(
+        St.SUCCEEDED, C.EXECUTED, provider_reference=ref, reported_state=state, subject_request_id="W"
+    )
 
 
 # ----------------------------------------------------------------- writes
@@ -375,3 +386,25 @@ def test_declared_idempotent_replay_remains_available_without_finality() -> None
     )
     e = decide(ctx(*RECON, caps=caps_, lookup_attempts=2, **TRIP), AUTH_NF).effects
     assert e.rearm_subject is RearmKind.REPLAY  # the existing replay rules, not NOT_FOUND, justify it
+
+
+# ----------------------------------------------------------------- operation-scoped attribution
+
+
+@pytest.mark.parametrize("state", [RS.PENDING, RS.CONFIRMED, RS.FAILED])
+@pytest.mark.parametrize(
+    "broken",
+    [{"subject_named": False}, {"subject_request_id": "X"}, {"subject_reference": "OTHER"}],
+    ids=["queried-by-trip-reference", "other-request-id", "conflicting-reference"],
+)
+def test_an_unattributed_checkout_answer_has_no_effect_on_the_write_or_booking(
+    state: RS, broken: dict  # type: ignore[type-arg]
+) -> None:
+    d = decide(ctx(*RECON, **CHK, **broken), lookup(state))
+    assert d.effects.target is None and not d.effects.adopt_subject and d.not_applied
+
+
+@pytest.mark.parametrize("state", [RS.PENDING, RS.CONFIRMED])
+def test_an_attributed_uncertain_checkout_is_adopted(state: RS) -> None:
+    d = decide(ctx(*RECON, **CHK), lookup(state))
+    assert d.effects.adopt_subject and not d.effects.evidence_from_subject and not d.not_applied

@@ -120,8 +120,11 @@ Atlas therefore treats an uncertain write as *dead* only on a **provider guarant
 
 1. The provider declares `not_found_is_authoritative`, **and**
 2. the provider declares `enforces_request_expiry`: Atlas sends `ProviderRequest.expires_at` and the provider guarantees it will not execute the request after `expires_at + request_expiry_tolerance`. At claim Atlas durably records `request_expires_at` and `finality_at = request_expires_at + tolerance` on the attempt (NULL if the provider declares no expiry), **and**
-3. the status lookup was **dispatched at or after** the subject attempt's `finality_at` (its answer was produced after the request could last have executed), **and**
-4. that lookup answered authoritative `NOT_FOUND` for a genuinely uncertain subject.
+3. the provider declares `consistent_lookups`: a status lookup reflects every write execution committed before the provider received that lookup, whether or not Atlas got the write's response, **and**
+4. the status lookup was **dispatched at or after** the subject attempt's `finality_at` (its answer was produced after the request could last have executed), **and**
+5. that lookup answered authoritative `NOT_FOUND` for a genuinely uncertain subject.
+
+Condition 3 is a safety correction to I1. Request expiry proves that nothing *new* can execute; it does not prove that an earlier execution is visible to an eventually consistent lookup, and `not_found_is_authoritative` is a statement about the moment of the answer, not about replica or index lag. An adapter declares `consistent_lookups` only if the provider documents it; the default is off.
 
 Only then may an uncertain `CREATE_TRIP` be re-armed (`PROVEN_NOT_EXECUTED`) or an uncertain checkout be failed. Otherwise the result is inconclusive: the write stays uncertain, lookups continue within their budget (a later lookup may find the request that landed late, which is adopted rather than duplicated), a provider-declared idempotent replay remains available, and finally the booking goes to manual review. Fail-closed; recovery is not made to look more automatic.
 
@@ -132,6 +135,26 @@ The deadline is **cooperative**: it is passed to the adapter (`ProviderRequest.d
 
 ### Time authority
 Persisted time (lease starts and expiries, schedules, lifecycle timestamps) comes from the database (`UnitOfWork.now()`, PostgreSQL `clock_timestamp()`), never from an application host's clock. A timestamp used for a lifecycle transition is read **after** the booking row lock is held, so it is never earlier than the booking's `updated_at`; strict domain timestamp validation is unchanged (no clamping). This includes `release_from_manual_review`, whose `clock` argument is accepted for compatibility but ignored.
+
+## Attributing a checkout status answer
+A lookup by trip reference proves something about the trip, not that checkout was accepted. A reported `PENDING`, `CONFIRMED` or `FAILED` about a checkout is acted on only when **all** of these hold:
+1. the provider declares `operation_scoped_status` for `INITIATE_CHECKOUT` (default: not declared);
+2. the query named the checkout by its client reference, or by a reference that checkout itself returned (the trip reference is never used; with neither, no lookup is sent);
+3. the response carries the checkout's `provider_request_id` as `subject_request_id`;
+4. `PENDING` / `CONFIRMED` carry a non-empty provider reference;
+5. the reference, if any, equals the one already accepted for that checkout.
+
+Otherwise the answer stays on the lookup operation (`response_summary.not_applied` says why), nothing is adopted and the booking does not move; the bounded lookup, declared replay and manual-review path continues. This also applies to ordinary polling in `AWAITING_CONFIRMATION`. An attributed `PENDING` or `CONFIRMED` about an uncertain checkout adopts that write as `SUCCEEDED`. Trip reconciliation and the `NOT_FOUND` finality rules are unchanged.
+
+Bookings confirmed before this rule may have relied on an unattributable answer. For a provider without client-reference lookup, review:
+
+```sql
+SELECT b.transaction_id FROM booking_transactions b
+WHERE b.status = 'CONFIRMED'
+  AND NOT EXISTS (SELECT 1 FROM provider_operations o
+                  WHERE o.transaction_id = b.transaction_id
+                    AND o.operation_type = 'INITIATE_CHECKOUT' AND o.status = 'SUCCEEDED');
+```
 
 ## Late responses and stale state
 - The result transaction takes the booking row lock, then does a compare-and-set on the operation (`attempt_count` and a *valid* lease). If the attempt was already resolved (for example by recovery) or its lease expired, the response is **discarded**: the operation is untouched and only a forensic note is appended to `response_summary.late_responses`.
@@ -158,7 +181,7 @@ See [ADR-009](decisions/ADR-009-recovery-isolation.md). One item's failure never
 - Concurrent passes list the same head of the queue (no `SKIP LOCKED`): safe, but the losers spend batch slots on skipped items.
 - A clean pass that cannot reset the streak (database trouble right after the work) leaves the item `PROCESSED` with a note; the streak then self-heals on the next clean pass.
 - **Hardening in progress** (see the approved plan): contradictory provider answers, operator resolutions of a parked uncertain write, separate trip/checkout references, single in-flight lookup, claim-time booking-state validation and a polling deadline are not implemented yet (I2, I5-I8).
-- A provider that declares no request expiry and no idempotency ends every uncertain write in manual review. That is intended.
+- A provider that declares no idempotency, and lacks either request expiry or consistent lookups, cannot have an uncertain write proven dead: unless a lookup finds it, it ends in manual review. That is intended.
 - Polling an `AWAITING_CONFIRMATION` booking has no overall deadline: a provider that reports `PENDING` forever is polled forever (no manual-review timeout yet).
 - Lease and poll durations are constructor parameters, not configuration.
 - A provider that answers a lookup with something contradictory (e.g. authoritative `NOT_FOUND` after accepting checkout) is treated as inconclusive, not as a failure.

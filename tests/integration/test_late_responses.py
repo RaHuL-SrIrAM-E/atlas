@@ -71,7 +71,7 @@ def test_response_arriving_after_reconciliation_finished_cannot_overwrite_it(
     assert S.AWAITING_CONFIRMATION not in [e.event.to_status for e in view.events]  # never regressed
 
     checkout = checkout_op(view)
-    assert checkout.operation.status is St.UNKNOWN  # the recorded outcome stayed as reconciled/orphaned
+    assert checkout.operation.status is St.SUCCEEDED  # adopted from the scoped lookup, not the late answer
     assert checkout.response_summary["late_responses"]
     again = h.orchestrator.get_status(bid)
     assert [e.event.id for e in again.events] == events_before
