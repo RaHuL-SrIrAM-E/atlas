@@ -49,6 +49,7 @@ class BookingStore(Protocol):
         *,
         expected_version: int,
         provider_reference: str | None = None,
+        ruled_out: UUID | None = None,
     ) -> None: ...
     def set_schedule(
         self,

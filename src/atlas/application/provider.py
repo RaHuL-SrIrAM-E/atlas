@@ -40,7 +40,7 @@ class ProviderCapabilities:
     consistent_lookups: bool = False
     # Operation types for which a status answer about a named write (named by its client
     # reference, or by a reference that write itself returned) describes THAT write and nothing
-    # else: PENDING/CONFIRMED only if the provider accepted it, FAILED only if it failed, never
+    # else (including NOT_FOUND, which without this proves nothing): PENDING/CONFIRMED only if the provider accepted it, FAILED only if it failed, never
     # derived from a parent (e.g. a checkout's state from its trip). The response must also carry
     # the write's `subject_request_id`. Without this, a checkout status answer changes nothing.
     operation_scoped_status: frozenset[ProviderOperationType] = frozenset()
@@ -94,6 +94,7 @@ class ProviderResponse:
     detail: str | None = None
     # For QUERY_STATUS: the client reference of the write this answer describes, as stated by the
     # provider. Adapters MUST take it from the provider's answer, never copy it from the request.
+    # For NOT_FOUND: set it only if the provider states which client reference it searched for.
     subject_request_id: str | None = None
 
 

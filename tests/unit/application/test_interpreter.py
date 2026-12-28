@@ -207,8 +207,8 @@ def test_not_found_is_authoritative_only_if_claimed_and_declared() -> None:
 
 TRIP = {"subject_type": Op.CREATE_TRIP, "subject_uncertain": True}
 RECON = (Op.QUERY_STATUS, S.RECONCILIATION_REQUIRED)
-AUTH = ProviderCapabilities(not_found_is_authoritative=True)
-AUTH_NF = ProviderResponse(St.NOT_FOUND, not_found_authoritative=True)
+AUTH = ProviderCapabilities(not_found_is_authoritative=True, lookup_by_client_reference=True)
+AUTH_NF = ProviderResponse(St.NOT_FOUND, not_found_authoritative=True, subject_request_id="W")
 
 
 @pytest.mark.parametrize("state", [RS.PENDING])

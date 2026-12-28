@@ -11,9 +11,13 @@ from atlas.domain.models import (
     ProviderOperationStatus as OpStatus,
     ProviderOperationType as OpType,
 )
-from atlas.domain.states import BookingStatus as S
+from atlas.domain.states import BookingStatus as S, TERMINAL_STATES
 from atlas.infrastructure.db.canonical import validate_json
-from atlas.infrastructure.db.errors import BookingNotFoundError, ConcurrentModificationError
+from atlas.infrastructure.db.errors import (
+    BookingNotFoundError,
+    ConcurrentModificationError,
+    UnresolvedWriteError,
+)
 from atlas.infrastructure.db.orm import BookingTransactionRow, ProviderOperationRow
 from atlas.application.records import StoredBooking
 from atlas.infrastructure.db.repositories._errors import translate_integrity_errors
@@ -249,12 +253,39 @@ class BookingRepository:
         )
         return list(rows)
 
+    def _refuse_over_open_writes(self, transaction_id: UUID, ruled_out: UUID | None) -> None:
+        """No terminal status while a write may still be sent, or may have executed.
+
+        `ruled_out` names the one write the caller's provider evidence settles. It cannot cover
+        an attempt still in flight, nor a replayed write, whose earlier attempt stays open.
+        The booking row is locked first, so a concurrent claim is either seen or waits.
+        """
+        self.get_for_update(transaction_id)
+        row = ProviderOperationRow
+        claimed = and_(row.status == OpStatus.PENDING.value, row.dispatched_at.is_not(None))
+        replayed = and_(
+            row.status != OpStatus.SUCCEEDED.value,
+            row.response_summary.contains({"rearms": [{"kind": "REPLAY"}]}),
+        )
+        uncertain = row.side_effect_certainty == SideEffectCertainty.MAYBE_EXECUTED.value
+        blocking = select(row.operation_id).where(
+            row.transaction_id == transaction_id,
+            row.operation_type != OpType.QUERY_STATUS.value,
+            or_(claimed, replayed, uncertain),
+        )
+        if ruled_out is not None:
+            blocking = blocking.where(or_(row.operation_id != ruled_out, claimed, replayed))
+        found = self._session.scalars(blocking.limit(1)).first()
+        if found is not None:
+            raise UnresolvedWriteError(f"booking {transaction_id}: write {found} is unresolved")
+
     def update(
         self,
         booking: BookingTransaction,
         *,
         expected_version: int,
         provider_reference: str | None = None,
+        ruled_out: UUID | None = None,
     ) -> None:
         """Compare-and-set on `version`. `provider_reference=None` leaves it unchanged.
 
@@ -270,6 +301,8 @@ class BookingRepository:
         }
         if provider_reference is not None:
             values["provider_reference"] = provider_reference
+        if booking.status in TERMINAL_STATES:
+            self._refuse_over_open_writes(booking.id, ruled_out)
         result = self._session.execute(
             update(BookingTransactionRow)
             .where(

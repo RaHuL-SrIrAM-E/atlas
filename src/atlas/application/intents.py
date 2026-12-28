@@ -72,8 +72,18 @@ def open_next_intent(
         return _add_checkout_intent(u, sb, now)  # no-op unless TRIP_CREATED
 
 
+def _write_pending(u: UnitOfWork, booking_id: UUID) -> bool:
+    """Only one unresolved write per booking may exist; adding another would raise."""
+    return any(
+        o.operation.status is OpStatus.PENDING and o.operation.type is not OpType.QUERY_STATUS
+        for o in u.operations.list_for_transaction(booking_id)
+    )
+
+
 def _add_trip_intent(u: UnitOfWork, sb: StoredBooking, now: datetime) -> UUID | None:
     booking_id = sb.booking.id
+    if _write_pending(u, booking_id):
+        return None
     if sb.booking.status is not S.CREATED or u.operations.count_of_type(
         booking_id, OpType.CREATE_TRIP.value
     ):
@@ -91,6 +101,8 @@ def _add_trip_intent(u: UnitOfWork, sb: StoredBooking, now: datetime) -> UUID | 
 
 def _add_checkout_intent(u: UnitOfWork, sb: StoredBooking, now: datetime) -> UUID | None:
     booking_id = sb.booking.id
+    if _write_pending(u, booking_id):
+        return None
     if sb.booking.status is not S.TRIP_CREATED or u.operations.count_of_type(
         booking_id, OpType.INITIATE_CHECKOUT.value
     ):

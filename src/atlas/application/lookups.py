@@ -10,7 +10,6 @@ from atlas.application.audit import record_manual_review_park
 from atlas.application.interpreter import (
     DecisionContext,
     Effects,
-    RearmKind,
     inconclusive_effects,
     is_uncertain,
 )
@@ -107,7 +106,7 @@ def open_lookup_intent(
                 poll_interval=poll_interval,
                 lookup_attempts=sb.reconcile_attempts,
                 subject_type=subject.operation.type if subject else None,
-                subject_replayed=_replayed(subject),
+                subject_replayed=bool(subject and subject.replayed),
                 subject_attempts_in_round=subject.attempts_in_round if subject else 0,
                 subject_uncertain=bool(subject and is_uncertain(subject)),
             )
@@ -124,13 +123,6 @@ def open_lookup_intent(
         )
         u.operations.add(op, subject_operation_id=subject.operation.id if subject else None)
         return LookupIntent(LookupKind.OPENED, op.id)
-
-
-def _replayed(subject: Any) -> bool:
-    return bool(
-        subject
-        and any(r.get("kind") == RearmKind.REPLAY for r in subject.response_summary.get("rearms", []))
-    )
 
 
 def _apply_without_lookup(u: Any, booking_id: UUID, subject: Any, e: Effects, now: Any) -> None:

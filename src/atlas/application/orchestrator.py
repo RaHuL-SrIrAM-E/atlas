@@ -18,7 +18,13 @@ from atlas.application.ports import (
     no_checkpoint,
 )
 from atlas.application.provider import BookingProvider
-from atlas.application.records import CreateOutcome, StoredBooking, StoredEvent, StoredOperation
+from atlas.application.records import (
+    CreateOutcome,
+    StoredBooking,
+    StoredEvent,
+    StoredOperation,
+    is_unsupported_write,
+)
 from atlas.domain.models import BookingAnnotation, ProviderOperationType as OpType
 from atlas.domain.states import BookingStatus as S
 
@@ -101,6 +107,10 @@ class BookingOrchestrator:
             raise BookingNotFound(str(booking_id))
         if sb.manual_review_reason:
             return False
+        for o in ops:
+            if o.is_intent and is_unsupported_write(o.operation.type):
+                self._dispatcher.dispatch(o.operation.id)  # parks; nothing is sent
+                return False
         by_type = {o.operation.type: o for o in ops if o.operation.type is not OpType.QUERY_STATUS}
         status = sb.booking.status
 

@@ -3,13 +3,17 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import and_, func, literal, not_, or_, select, update
+from sqlalchemy import ColumnElement, and_, exists, func, literal, not_, or_, select, update
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Session
 
 from atlas.application.provider import SideEffectCertainty
-from atlas.application.records import StoredOperation
-from atlas.domain.models import ProviderOperation, ProviderOperationStatus as OpStatus
+from atlas.application.records import WRITE_ELIGIBLE, StoredOperation, is_unsupported_write
+from atlas.domain.models import (
+    ProviderOperation,
+    ProviderOperationStatus as OpStatus,
+    ProviderOperationType as OpType,
+)
 from atlas.infrastructure.db.canonical import ensure_no_sensitive_keys, validate_json
 from atlas.infrastructure.db.errors import OperationNotFoundError
 from atlas.infrastructure.db.orm import BookingTransactionRow as Booking
@@ -27,6 +31,21 @@ def _recovery_ready(now: datetime) -> tuple[Any, Any]:
     return (
         or_(Booking.recovery_retry_at.is_(None), Booking.recovery_retry_at <= now),
         not_(and_(Booking.recovery_failures > 0, Booking.manual_review_reason.is_not(None))),
+    )
+
+
+_UNSUPPORTED = [k.value for k in OpType if is_unsupported_write(k)]
+
+
+def _sendable() -> ColumnElement[bool]:
+    """The one rule for both listing and claiming intents (over Row joined to its Booking):
+    lookups are read-only; a write goes only while the booking's status still calls for it."""
+    return or_(
+        Row.operation_type == "QUERY_STATUS",
+        *(
+            and_(Row.operation_type == kind.value, Booking.status.in_([s.value for s in statuses]))
+            for kind, statuses in WRITE_ELIGIBLE.items()
+        ),
     )
 
 
@@ -209,6 +228,8 @@ class OperationRepository:
                 Row.dispatched_at.is_(None),
                 Row.manual_review_reason.is_(None),
                 Booking.manual_review_reason.is_(None),  # claim() would refuse it: don't fill the batch
+                # likewise; unsupported writes are listed once so dispatch() can park them
+                or_(_sendable(), Row.operation_type.in_(_UNSUPPORTED)),
                 or_(Row.next_attempt_at.is_(None), Row.next_attempt_at <= now),
                 *_recovery_ready(now),
             )
@@ -229,6 +250,9 @@ class OperationRepository:
         finality_at: datetime | None = None,
     ) -> StoredOperation | None:
         """Phase 2. Exactly one caller wins per attempt; None if not claimable.
+
+        A write is claimable only while the booking's status calls for it. A lookup records the
+        state of its subject, to recognise a stale answer later.
 
         Nothing of a booking in manual review is claimable. The booking row is locked first and
         stays locked until the caller's transaction ends, so a claim and a park are serialised:
@@ -253,6 +277,12 @@ class OperationRepository:
                 Row.dispatched_at.is_(None),
                 Row.manual_review_reason.is_(None),
                 or_(Row.next_attempt_at.is_(None), Row.next_attempt_at <= now),
+                # the booking row is locked above, so this cannot change before commit
+                exists(
+                    select(Booking.transaction_id).where(
+                        Booking.transaction_id == Row.transaction_id, _sendable()
+                    )
+                ).correlate(Row),
             )
             .values(
                 dispatched_at=now,
@@ -267,7 +297,18 @@ class OperationRepository:
         if result.rowcount != 1:  # type: ignore[attr-defined]
             return None
         self._session.expire_all()
+        self._snapshot_subject(operation_id)
         return self.get(operation_id)
+
+    def _snapshot_subject(self, lookup_id: UUID) -> None:
+        """Under the booking lock taken by claim(): what the lookup is about, as of now."""
+        row = self._session.get(Row, lookup_id, populate_existing=True)
+        if row is None or row.subject_operation_id is None:
+            return
+        subject = self.get(row.subject_operation_id)
+        assert subject is not None
+        row.response_summary = {**row.response_summary, "subject_at_claim": subject.execution_marker}
+        self._session.flush()
 
     def record_result(
         self,
@@ -425,6 +466,7 @@ class OperationRepository:
             or row.manual_review_reason is None
             or row.status != OpStatus.TRANSIENT_FAILURE.value
             or row.side_effect_certainty != SideEffectCertainty.NOT_EXECUTED.value
+            or _to_stored(row).replayed  # an earlier attempt may have executed
         ):
             return False
         summary = dict(row.response_summary)

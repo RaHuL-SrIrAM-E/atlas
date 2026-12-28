@@ -22,6 +22,7 @@ SUCCEEDED | REJECTED | TIMEOUT | UNKNOWN | TRANSIENT_FAILURE | NOT_FOUND | LOOKU
 Special edges:
 - `TRANSIENT_FAILURE` + `NOT_EXECUTED` + attempts left: back to `INTENT` with `next_attempt_at` (same row, same `provider_request_id`).
 - Expired lease with no result: recovery records `UNKNOWN` / `MAYBE_EXECUTED` (an **orphan**).
+- A lookup answer is applied only if it is not stale (below).
 - Reconciliation may re-arm an *uncertain* write to `INTENT` (authoritative `NOT_FOUND` **after provable finality**, or declared idempotent replay) or resolve it to `SUCCEEDED` (adoption), with the reason stored in `response_summary`.
 
 `provider_request_id` is deterministic: `{booking}:CREATE_TRIP:1`, `{booking}:INITIATE_CHECKOUT:1`, `{booking}:QUERY_STATUS:{n}`. A `side_effect_certainty` is stored for writes: `NOT_EXECUTED` (provably never processed, e.g. connection refused), `MAYBE_EXECUTED` (timeout or ambiguous), `EXECUTED` (definitive answer). `NOT_EXECUTED` is honoured **only** with `TRANSIENT_FAILURE`; any other claim is downgraded to `MAYBE_EXECUTED`.
@@ -33,6 +34,8 @@ Special edges:
 | "Success" without a provider reference | `UNKNOWN` / MAYBE | treated as uncertain |
 | Definitive rejection | `REJECTED` / EXECUTED | `FAILED` (evidence: this operation) |
 | Transient, provably not executed (503 before processing, connection refused) | `TRANSIENT_FAILURE` / NOT_EXECUTED | retry same operation with backoff while attempts remain; then **park** (below) |
+| The same, answering a **replayed** write | `TRANSIENT_FAILURE` / **MAYBE** | stays uncertain: an earlier attempt is unresolved. No retry |
+| Rejection answering a **replayed** write | `UNKNOWN` / **MAYBE** | stays uncertain; the booking is not failed |
 | Timeout, lost response, ambiguous answer, adapter exception | `TIMEOUT` / `UNKNOWN` / MAYBE | `OUTCOME_UNKNOWN`, then reconciliation. **No retry, no `FAILED`.** |
 | Lookup: reports CONFIRMED (with reference) | `SUCCEEDED`, reported CONFIRMED | `CONFIRMED`; uncertain trip → **parked**, not adopted |
 | Lookup: reports PENDING | `SUCCEEDED`, reported PENDING | no change; poll again after `poll_interval` |
@@ -122,7 +125,9 @@ Atlas therefore treats an uncertain write as *dead* only on a **provider guarant
 2. the provider declares `enforces_request_expiry`: Atlas sends `ProviderRequest.expires_at` and the provider guarantees it will not execute the request after `expires_at + request_expiry_tolerance`. At claim Atlas durably records `request_expires_at` and `finality_at = request_expires_at + tolerance` on the attempt (NULL if the provider declares no expiry), **and**
 3. the provider declares `consistent_lookups`: a status lookup reflects every write execution committed before the provider received that lookup, whether or not Atlas got the write's response, **and**
 4. the status lookup was **dispatched at or after** the subject attempt's `finality_at` (its answer was produced after the request could last have executed), **and**
-5. that lookup answered authoritative `NOT_FOUND` for a genuinely uncertain subject.
+5. that lookup answered authoritative `NOT_FOUND` for a genuinely uncertain subject, **and**
+6. the answer provably describes that write: `operation_scoped_status` declared for its type, the query named it by client reference (`lookup_by_client_reference`), and the response echoes exactly its `provider_request_id` as `subject_request_id`. A missing or different id proves nothing, **and**
+7. the write was never replayed. Only the latest attempt's `finality_at` is stored, so an earlier attempt of a replayed write may still execute.
 
 Condition 3 is a safety correction to I1. Request expiry proves that nothing *new* can execute; it does not prove that an earlier execution is visible to an eventually consistent lookup, and `not_found_is_authoritative` is a statement about the moment of the answer, not about replica or index lag. An adapter declares `consistent_lookups` only if the provider documents it; the default is off.
 
@@ -144,7 +149,7 @@ A lookup by trip reference proves something about the trip, not that checkout wa
 4. `PENDING` / `CONFIRMED` carry a non-empty provider reference;
 5. the reference, if any, equals the one already accepted for that write.
 
-Otherwise the answer stays on the lookup operation (`response_summary.not_applied` says why), nothing is adopted and the booking does not move; the bounded lookup, declared replay and manual-review path continues. This also applies to ordinary polling of a checkout in `AWAITING_CONFIRMATION`. An attributed `PENDING` or `CONFIRMED` about an uncertain checkout adopts that write as `SUCCEEDED`. The `NOT_FOUND` finality rules are unchanged, except that a `NOT_FOUND` about a trip that names a different request is inconclusive.
+Otherwise the answer stays on the lookup operation (`response_summary.not_applied` says why), nothing is adopted and the booking does not move; the bounded lookup, declared replay and manual-review path continues. This also applies to ordinary polling of a checkout in `AWAITING_CONFIRMATION`. An attributed `PENDING` or `CONFIRMED` about an uncertain checkout adopts that write as `SUCCEEDED`. `NOT_FOUND` has its own attribution condition (condition 6 under Finality).
 
 An attributed `CONFIRMED` about an uncertain **trip** is never adopted: Atlas has not checked out, so the answer contradicts what it knows. The booking is parked for manual review at once, with no further lookup or replay. Releasing it lets lookups run again.
 
@@ -167,6 +172,33 @@ WHERE b.status = 'CONFIRMED'
                   WHERE o.transaction_id = b.transaction_id
                     AND o.operation_type = 'INITIATE_CHECKOUT' AND o.status = 'SUCCEEDED');
 ```
+
+## Stale lookup answers
+The `provider_request_id` is the same for every attempt, so it cannot show which state a question was asked about. When a lookup is claimed, the subject's status, attempt count and re-arm count are stored on it (`response_summary.subject_at_claim`). Under the booking lock, the answer is applied only if:
+- the subject is not queued, and still matches that snapshot (a lookup with no snapshot fails this), and
+- the booking is still `AWAITING_CONFIRMATION` or `RECONCILIATION_REQUIRED`.
+
+Otherwise it is recorded on the lookup (`not_applied`) with no transition, lookup budget, schedule change or park.
+
+## Sending a write
+| Write | Sent only while the booking is |
+|---|---|
+| `CREATE_TRIP` | `CREATED` or `RECONCILIATION_REQUIRED` |
+| `INITIATE_CHECKOUT` | `CHECKOUT_INITIATED` or `RECONCILIATION_REQUIRED` |
+
+`CONFIRM_BOOKING` and `CANCEL_BOOKING` are not supported (below). `claim` and `list_dispatchable` use the same SQL predicate, so an ineligible intent neither goes out nor takes a place in a batch. It stays `PENDING`. A queued replay whose type is no longer declared idempotent is not sent: the booking is parked.
+
+## Unsupported write types
+A queued `CONFIRM_BOOKING` or `CANCEL_BOOKING` is never claimed or sent, and never reaches the status lookup call. `advance()` or `run_once()` parks the booking with an "unsupported operation" reason: carrying on could act against the request. The operation stays `PENDING`; releasing the booking parks it again, and there is no supported command to remove it.
+
+## Terminal states and unresolved writes
+A booking cannot become `FAILED` or `CANCELLED` while a write is claimed and unrecorded, possibly executed, or replayed and not `SUCCEEDED`. `BookingRepository.update`, the only writer of booking status, enforces this under the booking lock. The one exception: a status lookup's evidence settles the write it asked about, provided that write is not in flight and was never replayed. A scoped `FAILED` for a replayed write is inconclusive.
+
+**Not closed by this:**
+- A worker can pause after claiming and send later, even after its lease expired and even into a parked booking. No database lock can prevent that. Only the provider can refuse a late request (`enforces_request_expiry`).
+- For a write never replayed, Atlas trusts that a scoped `FAILED` is final for it.
+- A park does not stop a write already claimed.
+- `CONFIRMED` is reached on positive evidence and is not covered by this rule.
 
 ## Late responses and stale state
 - The result transaction takes the booking row lock, then does a compare-and-set on the operation (`attempt_count` and a *valid* lease). If the attempt was already resolved (for example by recovery) or its lease expired, the response is **discarded**: the operation is untouched and only a forensic note is appended to `response_summary.late_responses`.

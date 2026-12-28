@@ -34,7 +34,12 @@ from atlas.application.provider import (
     ProviderResponse,
     SideEffectCertainty,
 )
-from atlas.application.records import StoredBooking, StoredOperation
+from atlas.application.records import (
+    WRITE_ELIGIBLE,
+    StoredBooking,
+    StoredOperation,
+    is_unsupported_write,
+)
 from atlas.domain.models import ProviderOperationStatus as OpStatus, ProviderOperationType as OpType
 from atlas.domain.transitions import transition
 
@@ -45,6 +50,7 @@ DEFAULT_LEASE_MARGIN = timedelta(seconds=5)
 
 class DispatchOutcome(StrEnum):
     NOT_CLAIMED = "NOT_CLAIMED"  # nothing sent: not an intent, not due, parked, or lost the race
+    UNSUPPORTED = "UNSUPPORTED"  # a write type Atlas cannot perform: never sent, booking parked
     RECORDED = "RECORDED"
     DISCARDED_LATE = "DISCARDED_LATE"  # the result arrived too late; newer state was not touched
 
@@ -65,6 +71,7 @@ def apply_transition(
     reason: str | None,
     metadata: dict[str, Any],
     provider_reference: str | None,
+    ruled_out: Any = None,
 ) -> Any:
     """Validate with the domain, then persist booking update + event in the caller's transaction."""
     result = transition(
@@ -76,7 +83,10 @@ def apply_transition(
         external_operation_dispatched=True,  # an operation was dispatched before any transition here
     )
     u.bookings.update(
-        result.booking, expected_version=current.booking.version, provider_reference=provider_reference
+        result.booking,
+        expected_version=current.booking.version,
+        provider_reference=provider_reference,
+        ruled_out=ruled_out,
     )
     u.events.append(result.event, metadata)
     return result
@@ -124,8 +134,14 @@ class OperationDispatcher:
             if pending is None:
                 return DispatchResult(DispatchOutcome.NOT_CLAIMED)
             # claim() needs the booking row lock; take it here so that time is read after any wait
-            u.bookings.get_for_update(pending.operation.booking_id)
+            locked = u.bookings.get_for_update(pending.operation.booking_id)
+            assert locked is not None
             now = u.now()  # database time: the lease is judged by the same clock everywhere
+            if is_unsupported_write(pending.operation.type):
+                self._park_unsupported(u, locked, operation_id, now)
+                return DispatchResult(DispatchOutcome.UNSUPPORTED)
+            if self._park_unsafe_replay(u, locked, operation_id, now):
+                return DispatchResult(DispatchOutcome.NOT_CLAIMED)
             expires_at = now + self.client_deadline
             # Finality exists ONLY if the provider declared that it enforces request expiry,
             # and only for writes (a lookup is read-only: nothing to prove).
@@ -185,12 +201,52 @@ class OperationDispatcher:
 
     # ----------------------------------------------------------------- internals
 
+    def _park_unsafe_replay(
+        self, u: UnitOfWork, booking: StoredBooking, operation_id: Any, now: Any
+    ) -> bool:
+        """A replay is safe only while the provider declares that write idempotent. One queued
+        under a declaration that has since been withdrawn is parked, never sent."""
+        op = u.operations.get(operation_id)  # re-read under the booking lock
+        if (
+            op is None
+            or not op.is_intent
+            or not op.replayed
+            or op.operation.type in self._provider.capabilities.idempotent_writes
+            or booking.manual_review_reason is not None
+            or booking.booking.status not in WRITE_ELIGIBLE.get(op.operation.type, frozenset())
+        ):
+            return False
+        booking_id = booking.booking.id
+        reason = f"queued replay of {op.operation.type} not sent: idempotency is no longer declared"
+        u.bookings.set_schedule(booking_id, next_action_at=None, manual_review_reason=reason)
+        record_manual_review_park(
+            u, booking_id, reason, now=now, source="dispatcher", operation_id=operation_id
+        )
+        return True
+
+    def _park_unsupported(
+        self, u: UnitOfWork, booking: StoredBooking, operation_id: Any, now: Any
+    ) -> None:
+        """Someone queued something Atlas cannot do. Stop the booking and ask a human: going
+        on could act against it (e.g. checking out a booking with a cancellation queued)."""
+        op = u.operations.get(operation_id)  # re-read under the booking lock
+        if op is None or not op.is_intent or booking.manual_review_reason is not None:
+            return
+        booking_id = booking.booking.id
+        reason = f"unsupported operation {op.operation.type} is queued: never sent"
+        u.bookings.set_schedule(booking_id, next_action_at=None, manual_review_reason=reason)
+        record_manual_review_park(
+            u, booking_id, reason, now=now, source="dispatcher", operation_id=operation_id
+        )
+
     def _call(self, request: ProviderRequest) -> ProviderResponse:
         if request.operation_type is OpType.CREATE_TRIP:
             return self._provider.create_trip(request)
         if request.operation_type is OpType.INITIATE_CHECKOUT:
             return self._provider.initiate_checkout(request)
-        return self._provider.get_status(request)
+        if request.operation_type is OpType.QUERY_STATUS:
+            return self._provider.get_status(request)
+        raise ValueError(f"unsupported operation type {request.operation_type}")
 
     def _build_request(
         self, op: StoredOperation, booking: StoredBooking, subject: StoredOperation | None
@@ -224,11 +280,15 @@ class OperationDispatcher:
         self, u: UnitOfWork, op: StoredOperation, booking: StoredBooking
     ) -> DecisionContext:
         subject = u.operations.get(op.subject_operation_id) if op.subject_operation_id else None
-        replayed = bool(
-            subject
-            and any(r.get("kind") == RearmKind.REPLAY for r in subject.response_summary.get("rearms", []))
-        )
         return DecisionContext(
+            replayed=op.replayed,
+            subject_changed=bool(
+                subject
+                and (
+                    subject.operation.status is OpStatus.PENDING
+                    or op.response_summary.get("subject_at_claim") != subject.execution_marker
+                )
+            ),
             op_type=op.operation.type,
             booking_status=booking.booking.status,
             attempts_in_round=op.attempts_in_round,
@@ -238,7 +298,7 @@ class OperationDispatcher:
             poll_interval=self.poll_interval,
             lookup_attempts=booking.reconcile_attempts,
             subject_type=subject.operation.type if subject else None,
-            subject_replayed=replayed,
+            subject_replayed=bool(subject and subject.replayed),
             subject_attempts_in_round=subject.attempts_in_round if subject else 0,
             subject_uncertain=bool(subject and is_uncertain(subject)),
             subject_finality_reached=self._finality_reached(op, subject),
@@ -254,17 +314,21 @@ class OperationDispatcher:
         )
 
     def _finality_reached(self, lookup: StoredOperation, subject: StoredOperation | None) -> bool:
-        """True only if this lookup's answer can prove whether the subject attempt ever executed.
+        """True only if this lookup's answer can prove whether the subject write ever executed.
 
         Requires (1) a provider that declares request expiry, (2) that declares consistent
         lookups, so an execution committed before the lookup arrived is visible to it, (3) a
         finality instant recorded for the subject's latest attempt, and (4) that THIS lookup was
         dispatched at/after that instant, when the subject could no longer newly execute.
+
+        Only the LATEST attempt's finality is stored. A replayed write has an earlier attempt that
+        may still execute, so it can never be proven absent.
         """
         return bool(
             self._provider.capabilities.enforces_request_expiry
             and self._provider.capabilities.consistent_lookups
             and subject is not None
+            and not subject.replayed
             and subject.finality_at is not None
             and lookup.dispatched_at is not None
             and lookup.dispatched_at >= subject.finality_at
@@ -366,6 +430,8 @@ class OperationDispatcher:
                     "operation_status": evidence.operation.status.value,
                 },
                 provider_reference=d.provider_reference,
+                # a lookup reaches a terminal state only on proof about its subject
+                ruled_out=op.subject_operation_id,
             )
         if e.set_schedule or e.booking_manual_review:
             u.bookings.set_schedule(

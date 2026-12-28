@@ -43,3 +43,24 @@
 **Decision:** the same attribution rule applies to `CREATE_TRIP`. An attributed `CONFIRMED` for an uncertain trip is not adopted; the booking is parked for manual review. A trip `NOT_FOUND` naming a different request is inconclusive.
 
 **Consequences:** adapters must declare `operation_scoped_status` for `CREATE_TRIP` and echo the request id, otherwise uncertain trips are not adopted or failed by lookup.
+
+## Amendment: execution finality and stale answers
+**Trigger:** design review for I5. A `NOT_FOUND` naming no request could re-send an executed write; a replay answering "not executed", or a later attempt's finality, erased an earlier attempt's uncertainty; and an old lookup answer could finalise a booking whose resend was queued and then sent.
+
+**Decision:**
+- Absence proves non-execution only for a scoped answer that echoes the write's request id, to a query by client reference, about a write never replayed.
+- "Not executed" or a rejection answering a replayed write stays uncertain, and such an operation cannot be released for a self-retry.
+- A lookup answer applies only if its subject is as it was when the lookup was claimed.
+- A write is listed and claimed only in the booking statuses that call for it, and a queued replay only while idempotency is declared.
+
+**Consequences:** less automatic recovery. Replayed writes end in manual review unless a lookup finds them, as do providers whose `NOT_FOUND` cannot state what was searched. No schema change.
+
+## Amendment: terminal states and unresolved writes
+**Trigger:** a worker stalled past its lease; its write was replayed, a lookup reported `FAILED`, the booking was failed, and the stalled send then executed.
+
+**Decision:**
+- A lookup's `FAILED` never fails a replayed write. No provider capability currently declares failure final for a request id.
+- No terminal booking state over an unresolved write, except one settled by lookup evidence (never replayed, not in flight).
+- Unsupported write types are never sent; their booking is parked.
+
+**Consequences:** a genuinely failed replayed write ends in manual review. The pause between claim and network call remains; database locking cannot remove it. No schema change.

@@ -11,6 +11,10 @@ class ConcurrentModificationError(PersistenceError, LostRaceError):
     """Optimistic concurrency check failed: the stored version is not the expected one."""
 
 
+class UnresolvedWriteError(PersistenceError):
+    """A terminal status was requested while a write may still be sent or executed."""
+
+
 class BookingNotFoundError(PersistenceError):
     pass
 

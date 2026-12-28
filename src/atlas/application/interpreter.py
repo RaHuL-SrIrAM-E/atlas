@@ -9,7 +9,7 @@ from datetime import timedelta
 from enum import StrEnum
 
 from atlas.application.ports import RetryPolicy
-from atlas.application.records import StoredOperation
+from atlas.application.records import WRITE_ELIGIBLE, StoredOperation
 from atlas.application.provider import (
     ProviderCapabilities,
     ProviderResponse,
@@ -23,11 +23,8 @@ from atlas.domain.models import (
 from atlas.domain.states import BookingStatus as S
 
 WRITE_TYPES = frozenset({OpType.CREATE_TRIP, OpType.INITIATE_CHECKOUT})
-# Booking statuses in which a write operation's result may legitimately change the booking.
-_EXPECTED: dict[OpType, frozenset[S]] = {
-    OpType.CREATE_TRIP: frozenset({S.CREATED, S.RECONCILIATION_REQUIRED}),
-    OpType.INITIATE_CHECKOUT: frozenset({S.CHECKOUT_INITIATED, S.RECONCILIATION_REQUIRED}),
-}
+# Booking statuses in which a lookup's answer may act on the booking.
+_AWAITING_ANSWER = frozenset({S.AWAITING_CONFIRMATION, S.RECONCILIATION_REQUIRED})
 
 
 class RearmKind(StrEnum):
@@ -84,6 +81,10 @@ class DecisionContext:
     subject_reference: str | None = None  # a reference the subject write itself returned
     # The query named the subject write (by its client reference or by its own reference).
     subject_named: bool = False
+    # The subject is queued, or changed since this lookup was claimed (or the claim recorded
+    # nothing to compare with): the answer is about a state that no longer exists.
+    subject_changed: bool = False
+    replayed: bool = False  # the write being answered was queued as a replay at some point
 
 
 def is_uncertain(op: "StoredOperation") -> bool:
@@ -120,9 +121,16 @@ def _normalise_write(op_type: OpType, r: ProviderResponse) -> tuple[OpStatus, Si
 
 def _decide_write(ctx: DecisionContext, r: ProviderResponse) -> Decision:
     status, certainty, detail = _normalise_write(ctx.op_type, r)
+    if ctx.replayed and certainty is SideEffectCertainty.NOT_EXECUTED:
+        # Only THIS attempt did not execute. An earlier one is still unresolved.
+        certainty = SideEffectCertainty.MAYBE_EXECUTED
+        detail = f"replay not executed; an earlier attempt is unresolved: {detail or status}"
+    elif ctx.replayed and status is OpStatus.REJECTED:
+        status, certainty = OpStatus.UNKNOWN, SideEffectCertainty.MAYBE_EXECUTED
+        detail = f"replay rejected; an earlier attempt is unresolved: {detail or 'rejected'}"
     ref = r.provider_reference if status is OpStatus.SUCCEEDED else None
     b = ctx.booking_status
-    expected = b in _EXPECTED.get(ctx.op_type, frozenset())
+    expected = b in WRITE_ELIGIBLE.get(ctx.op_type, frozenset())
     eff = Effects()
 
     if status is OpStatus.SUCCEEDED:
@@ -235,12 +243,30 @@ def _attribution_failure(ctx: DecisionContext, r: ProviderResponse) -> str | Non
     return None
 
 
+def _names_subject(ctx: DecisionContext, r: ProviderResponse) -> bool:
+    """Does a NOT_FOUND provably describe the subject write? A missing id never does."""
+    return (
+        ctx.subject_type in ctx.capabilities.operation_scoped_status
+        and ctx.capabilities.lookup_by_client_reference
+        and ctx.subject_request_id is not None
+        and r.subject_request_id == ctx.subject_request_id
+    )
+
+
 def _decide_lookup(ctx: DecisionContext, r: ProviderResponse) -> Decision:
     kind, status, reported, auth, detail = _classify_lookup(ctx, r)
     ref = r.provider_reference if status is OpStatus.SUCCEEDED else None
     b = ctx.booking_status
     subject = ctx.subject_type
     eff = Effects()
+
+    stale = None
+    if ctx.subject_changed:
+        stale = "the write changed or is queued for a resend since this was asked"
+    elif b not in _AWAITING_ANSWER:
+        stale = "the booking changed and no longer awaits this answer"
+    if stale:  # recorded on the lookup only: no transition, budget, schedule or park
+        return Decision(status, None, ref, reported, auth, detail, Effects(), not_applied=stale)
 
     # Every reported state must prove it is about the write being reconciled, trip or checkout.
     if kind in (_Kind.PENDING, _Kind.CONFIRMED, _Kind.FAILED):
@@ -249,6 +275,13 @@ def _decide_lookup(ctx: DecisionContext, r: ProviderResponse) -> Decision:
             return Decision(
                 status, None, ref, reported, auth, detail, inconclusive_effects(ctx), not_applied=refused
             )
+
+    # An earlier attempt of a replayed write may still execute, whatever is reported now.
+    if kind is _Kind.FAILED and ctx.subject_replayed:
+        refused = "FAILED reported for a replayed write: an earlier attempt is unresolved"
+        return Decision(
+            status, None, ref, reported, auth, detail, inconclusive_effects(ctx), not_applied=refused
+        )
 
     if b is S.AWAITING_CONFIRMATION:
         if kind is _Kind.CONFIRMED:
@@ -260,9 +293,6 @@ def _decide_lookup(ctx: DecisionContext, r: ProviderResponse) -> Decision:
         else:
             eff = inconclusive_effects(ctx)
     elif b is S.RECONCILIATION_REQUIRED and subject is OpType.CREATE_TRIP:
-        # A NOT_FOUND normally names no request. One that names a DIFFERENT request is not about
-        # this trip and must not license a re-send.
-        misdirected = r.subject_request_id is not None and r.subject_request_id != ctx.subject_request_id
         if kind is _Kind.CONFIRMED:
             # Atlas has not checked out, so this contradicts what it knows: adopting it would
             # send a checkout for something the provider says is already confirmed.
@@ -282,8 +312,8 @@ def _decide_lookup(ctx: DecisionContext, r: ProviderResponse) -> Decision:
             )
         elif kind is _Kind.FAILED:
             eff = Effects(target=S.FAILED, reason="provider reports trip creation failed", set_schedule=True)
-        elif kind is _Kind.NOT_FOUND_AUTHORITATIVE and (
-            misdirected or not (ctx.subject_uncertain and ctx.subject_finality_reached)
+        elif kind is _Kind.NOT_FOUND_AUTHORITATIVE and not (
+            ctx.subject_uncertain and ctx.subject_finality_reached and _names_subject(ctx, r)
         ):
             # Authoritative, but NOT proof that the original request can no longer execute:
             # stay uncertain (bounded lookups, declared-idempotent replay, then manual review).
@@ -315,7 +345,7 @@ def _decide_lookup(ctx: DecisionContext, r: ProviderResponse) -> Decision:
         elif kind is _Kind.FAILED:
             eff = Effects(target=S.FAILED, reason="provider reports the booking failed", set_schedule=True)
         elif kind is _Kind.NOT_FOUND_AUTHORITATIVE and (
-            ctx.subject_uncertain and ctx.subject_finality_reached
+            ctx.subject_uncertain and ctx.subject_finality_reached and _names_subject(ctx, r)
         ):
             eff = Effects(
                 target=S.FAILED,

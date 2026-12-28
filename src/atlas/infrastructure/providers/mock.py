@@ -196,6 +196,7 @@ class ScriptedMockProvider:
         if behaviour in (Lookup.NOT_FOUND, Lookup.NOT_FOUND_CLAIMING_AUTHORITY):
             return ProviderResponse(
                 OpStatus.NOT_FOUND,
+                subject_request_id=request.subject_request_id,  # "I searched for this key"
                 not_found_authoritative=(
                     behaviour is Lookup.NOT_FOUND_CLAIMING_AUTHORITY
                     or self.capabilities.not_found_is_authoritative
@@ -222,7 +223,9 @@ class ScriptedMockProvider:
         # TRUTH
         if rec is None:
             return ProviderResponse(
-                OpStatus.NOT_FOUND, not_found_authoritative=self.capabilities.not_found_is_authoritative
+                OpStatus.NOT_FOUND,
+                not_found_authoritative=self.capabilities.not_found_is_authoritative,
+                subject_request_id=request.subject_request_id,
             )
         if rec.kind is OpType.INITIATE_CHECKOUT:
             rec.polls_seen += 1
